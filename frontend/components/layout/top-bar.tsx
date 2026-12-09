@@ -1,6 +1,8 @@
 "use client";
 
-import { ChevronDown, ChevronRight, Play } from "lucide-react";
+import { useState } from "react";
+import { fetchRecentRuns, type ApiRun } from "@/lib/api";
+import { ChevronRight, History, Play } from "lucide-react";
 import { StatusPill } from "@/components/status-pill";
 import type { WorkflowStatus } from "@/lib/workbench-types";
 
@@ -16,17 +18,29 @@ export type TopBarRunState = {
 type TopBarProps = {
   run: TopBarRunState;
   onNewRun: () => void;
+  onSelectRun?: (id: string) => void;
   onModeChange?: (mode: "reproduce" | "productize") => void;
 };
 
-export function TopBar({ run, onNewRun, onModeChange }: TopBarProps) {
+export function TopBar({ run, onNewRun, onModeChange, onSelectRun }: TopBarProps) {
+  const [runs, setRuns] = useState<ApiRun[]>([]);
+  const [status, setStatus] = useState("");
+  async function loadHistory() {
+    setStatus("Loading runs…");
+    try {
+      const items = await fetchRecentRuns();
+      setRuns(items);
+      setStatus(items.length ? "" : "No saved runs yet.");
+    } catch {
+      setStatus("Could not load run history.");
+    }
+  }
   return (
     <header className="topbar" aria-label="Project context">
       <div className="breadcrumbs">
         <span>Projects</span>
         <ChevronRight size={15} />
         <strong>{run.projectName}</strong>
-        <ChevronDown size={15} />
       </div>
 
       <label className="mode-control">
@@ -58,10 +72,22 @@ export function TopBar({ run, onNewRun, onModeChange }: TopBarProps) {
         </button>
       </div>
 
-      <button className="profile-menu" aria-label="Local workspace session" type="button">
-        <span className="avatar">PP</span>
-        <ChevronDown size={15} />
-      </button>
+      <details className="run-history" onToggle={(event) => { if (event.currentTarget.open) void loadHistory(); }}>
+        <summary aria-label="Run history" title="Run history"><History size={17} /></summary>
+        <div className="history-list">
+          <strong>Recent runs</strong>
+          {status && <p role="status">{status}</p>}
+          {!status && runs.map((item) => (
+            <button key={item.run_id} type="button" onClick={(event) => {
+              event.currentTarget.closest("details")?.removeAttribute("open");
+              onSelectRun?.(item.run_id);
+            }}>
+              <span>{item.task || item.run_id}</span>
+              <small>{item.mode} · {item.status.replace("_", " ")}</small>
+            </button>
+          ))}
+        </div>
+      </details>
     </header>
   );
 }

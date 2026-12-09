@@ -1,4 +1,5 @@
 export type WorkflowStatus =
+  | "cancelled"
   | "pending"
   | "running"
   | "success"

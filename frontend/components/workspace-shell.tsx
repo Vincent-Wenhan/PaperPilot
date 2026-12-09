@@ -43,19 +43,16 @@ import {
   uploadPdf,
   type ApiAction,
   type ApiCommandRunResult,
-  type ApiEvent,
   type ApiGraphNode,
   type ApiRevisionAction,
   type ApiRun,
   type ApiRunResult,
-  API_BASE,
 } from "@/lib/api";
+import { computeElapsed, buildNavItems, appendUniquePaths, describeActionError, formatCommandResults, buildResultSummary } from "@/features/runs/run-display";
 import { enrichGraphFromEvents } from "@/lib/run-graph";
-import { planSteps } from "@/lib/mock-data";
+import { useRunStream } from "@/features/runs/use-run-stream";
 import type {
   AgentEvent,
-  PlanStep,
-  ProjectNavItem,
   RunMode,
   WorkflowStatus,
 } from "@/lib/workbench-types";
@@ -67,12 +64,12 @@ const defaultRunForm: RunFormState = {
   pdf_path: "",
   pdf_paths: [],
   github_url: "",
-  hardware: "",
+  hardware: "CPU only",
   gpu_info: "",
-  goal: "",
+  goal: "minimal training experiment",
   target_user: "",
   product_goal: "",
-  preferred_type: "",
+  preferred_type: "auto",
   api_key: "",
   base_url: "https://api.openai.com/v1",
   model: "gpt-4o-mini",
@@ -92,14 +89,6 @@ function writeActiveRunId(runId: string) {
   window.localStorage.removeItem(ACTIVE_RUN_STORAGE_KEY);
 }
 
-function rememberActiveRun(run: ApiRun) {
-  if (run.status === "running") {
-    writeActiveRunId(run.run_id);
-    return;
-  }
-  clearActiveRunId();
-}
-
 function clearActiveRunId() {
   window.sessionStorage.removeItem(ACTIVE_RUN_STORAGE_KEY);
   window.localStorage.removeItem(ACTIVE_RUN_STORAGE_KEY);
@@ -113,20 +102,19 @@ export function WorkspaceShell() {
   const [apiRun, setApiRun] = useState<ApiRun | null>(null);
   const [timelineEvents, setTimelineEvents] = useState<AgentEvent[]>([]);
   const [graphNodes, setGraphNodes] = useState<ApiGraphNode[]>([]);
+  const editedForm = useRef(false);
   const [runForm, setRunForm] = useState<RunFormState>(defaultRunForm);
   const [creatingRun, setCreatingRun] = useState(false);
   const [testingConnection, setTestingConnection] = useState(false);
   const [savingConfig, setSavingConfig] = useState(false);
   const [query, setQuery] = useState("");
   const [selectedNavId, setSelectedNavId] = useState("run");
-  const [planState, setPlanState] = useState<PlanStep[]>([]);
   const [apiActions, setApiActions] = useState<ApiAction[]>([]);
   const [notice, setNotice] = useState(
     "Upload a PDF and configure agent settings, then create a backend run.",
   );
   const [uploadedFileName, setUploadedFileName] = useState("");
   const [uploadingPdf, setUploadingPdf] = useState(false);
-  const fileInputRef = useRef<HTMLInputElement>(null);
 
   const [newRunDrawerOpen, setNewRunDrawerOpen] = useState(false);
   const [approvalOpen, setApprovalOpen] = useState(true);
@@ -138,7 +126,8 @@ export function WorkspaceShell() {
   const [executingProductizeProposalIndex, setExecutingProductizeProposalIndex] = useState<number | null>(null);
 
   const activeRunId = apiRun?.run_id;
-  const activeRunStatus = apiRun?.status;
+  const selectedRun = useRef<string | undefined>(undefined);
+  const selection = useRef(0);
   const currentProject = apiRun?.project_id ?? runForm.project_id;
   const currentMode = apiRun?.mode ?? runForm.mode;
   const currentTask =
@@ -157,7 +146,7 @@ export function WorkspaceShell() {
     runId: apiRun?.run_id,
     mode: currentMode,
     status: apiRun?.status ?? "pending",
-    elapsed: computeElapsed(apiRun?.created_at),
+    elapsed: computeElapsed(apiRun?.created_at, apiRun?.status === "running" ? undefined : apiRun?.updated_at),
     model: currentModel,
   };
 
@@ -224,223 +213,14 @@ export function WorkspaceShell() {
     targetUser,
   };
 
-  // Load persisted LLM config on mount
-  useEffect(() => {
-    fetchLlmConfig()
-      .then((config) => {
-        setRunForm((current) => ({
-          ...current,
-          api_key: config.api_key || current.api_key,
-          base_url: config.base_url || current.base_url,
-          model: config.model || current.model,
-          implementation_model: config.implementation_model || current.implementation_model,
-        }));
-      })
-      .catch(() => {
-        // Backend not available yet — keep defaults
-      });
-  }, []);
-
-  useEffect(() => {
-    if (pendingApprovalActions.length > 0) {
-      setApprovalOpen(true);
-    }
-  }, [pendingApprovalActions.length]);
-
-  // Restore only actively running backend work. Review/completed runs should not
-  // make a fresh page load look stuck on an old session.
-  useEffect(() => {
-    const storedRunId = readActiveRunId();
-    if (!storedRunId) {
-      return;
-    }
-    const restoreRunId = storedRunId;
-    let cancelled = false;
-    async function restoreRun() {
-      try {
-        const [
-          restoredRun,
-          restoredEvents,
-          restoredGraph,
-          restoredActions,
-          restoredCommands,
-          restoredResult,
-        ] = await Promise.all([
-          fetchRun(restoreRunId),
-          fetchRunEvents(restoreRunId),
-          fetchRunGraph(restoreRunId).catch(() => []),
-          fetchRunActions(restoreRunId).catch(() => []),
-          fetchCommandResults(restoreRunId).catch(() => []),
-          fetchRunResult(restoreRunId).catch(() => null),
-        ]);
-        if (cancelled) {
-          return;
-        }
-        if (restoredRun.status !== "running") {
-          clearStaleRun(
-            restoreRunId,
-            `Previous run ${restoreRunId} is not running anymore. Start a new run when you want to submit fresh inputs.`,
-          );
-          return;
-        }
-        setApiRun(restoredRun);
-        setTimelineEvents(restoredEvents.map(eventFromApi));
-        setGraphNodes(enrichGraphFromEvents(restoredGraph, restoredEvents, restoredRun.mode));
-        setPlanState(planForRunStatus(restoredRun));
-        setNotice(restoredRun.summary);
-        setApiActions(restoredActions);
-        setCommandResults(restoredCommands);
-        setRunResult(restoredResult);
-        setEvaluationIssues(restoredResult ? issuesFromRunResult(restoredResult) : []);
-      } catch (error) {
-        if (cancelled) {
-          return;
-        }
-        if (isNotFoundError(error)) {
-          clearStaleRun(
-            restoreRunId,
-            `Run ${restoreRunId} is no longer available in the backend process. The backend may have restarted; start a new run or inspect saved outputs on disk.`,
-          );
-          return;
-        }
-        const message = error instanceof Error ? error.message : "restore failed";
-        setNotice(`Could not restore previous run: ${message}`);
-      }
-    }
-    void restoreRun();
-    return () => {
-      cancelled = true;
-    };
-  }, []);
-
-  // Live updates via WebSocket when a run is active.
-  useEffect(() => {
-    if (!activeRunId) {
-      return;
-    }
-    const runId = activeRunId;
-    let closed = false;
-
-    const wsUrl = `${API_BASE.replace(/^http/, "ws")}/ws/runs/${runId}`;
-    let socket: WebSocket | null = null;
-    let reconnectTimer: number | null = null;
-
-    const refreshCompanion = async () => {
-      try {
-        const [nextRun, nextGraph, nextActions, nextCommands, nextResult] =
-          await Promise.all([
-            fetchRun(runId),
-            fetchRunGraph(runId).catch(() => []),
-            fetchRunActions(runId).catch(() => []),
-            fetchCommandResults(runId).catch(() => []),
-            fetchRunResult(runId).catch(() => null),
-          ]);
-        if (closed) return;
-        setApiRun(nextRun);
-        setGraphNodes(enrichGraphFromEvents(nextGraph, [], nextRun.mode));
-        setApiActions(nextActions);
-        setCommandResults(nextCommands);
-        setRunResult(nextResult);
-        setEvaluationIssues(nextResult ? issuesFromRunResult(nextResult) : []);
-      } catch (error) {
-        if (!closed && isNotFoundError(error)) {
-          clearStaleRun(
-            runId,
-            `Run ${runId} is stale because the backend no longer has its state.`,
-          );
-        }
-      }
-    };
-
-    const handleEvent = (event: ApiEvent) => {
-      setTimelineEvents((events) => {
-        if (events.some((item) => item.id === event.event_id)) {
-          return events;
-        }
-        return [eventFromApi(event), ...events];
-      });
-    };
-
-    const connect = () => {
-      socket = new WebSocket(wsUrl);
-      socket.onopen = () => {
-        // pull initial state once the socket is live
-        void refreshCompanion();
-      };
-      socket.onmessage = (message) => {
-        try {
-          const event = JSON.parse(message.data) as ApiEvent;
-          handleEvent(event);
-          void refreshCompanion();
-        } catch {
-          // ignore malformed payloads — the companion poll will reconcile
-        }
-      };
-      socket.onerror = () => {
-        // fall back silently; the reconnect loop will retry
-      };
-      socket.onclose = () => {
-        if (closed) return;
-        reconnectTimer = window.setTimeout(connect, 2000);
-      };
-    };
-
-    connect();
-    void refreshCompanion();
-
-    return () => {
-      closed = true;
-      if (reconnectTimer) {
-        window.clearTimeout(reconnectTimer);
-      }
-      socket?.close();
-    };
-  }, [activeRunId]);
-
-  // Fetch durable outputs when a run reaches a review or terminal state.
-  useEffect(() => {
-    if (!activeRunId) return;
-    if (activeRunStatus !== "success" && activeRunStatus !== "waiting_review" && activeRunStatus !== "failed") return;
-    Promise.all([
-      fetchRunResult(activeRunId).catch(() => null),
-      fetchCommandResults(activeRunId).catch(() => []),
-      fetchRunActions(activeRunId).catch(() => []),
-    ])
-      .then(([result, commands, actions]) => {
-        setRunResult(result);
-        setCommandResults(commands);
-        setApiActions(actions);
-        setEvaluationIssues(result ? issuesFromRunResult(result) : []);
-      })
-      .catch(() => {});
-  }, [activeRunId, activeRunStatus]);
-
-  function addTimelineEvent(message: string, status: WorkflowStatus = "running") {
-    setTimelineEvents((events) => [
-      {
-        id: `local-${Date.now()}`,
-        time: new Date().toLocaleTimeString([], {
-          hour: "2-digit",
-          minute: "2-digit",
-          second: "2-digit",
-        }),
-        agent: "Workbench",
-        eventType: "ui_action",
-        message,
-        status,
-      },
-      ...events,
-    ]);
-  }
-
   function clearStaleRun(runId: string, message: string) {
     clearActiveRunId();
+    selectedRun.current = undefined;
     setApiRun(null);
     setApiActions([]);
     setCommandResults([]);
     setRunResult(null);
     setEvaluationIssues([]);
-    setPlanState(planSteps);
     setNotice(message);
     setTimelineEvents((events) => [
       {
@@ -477,35 +257,139 @@ export function WorkspaceShell() {
     );
   }
 
+  // Load persisted LLM config on mount
+  useEffect(() => {
+    fetchLlmConfig()
+      .then((config) => {
+        if (editedForm.current) return;
+        setRunForm((current) => ({
+          ...current,
+          mock_mode: config.configured === false || current.mock_mode,
+          base_url: config.base_url || current.base_url,
+          model: config.model || current.model,
+          implementation_model: config.implementation_model || current.implementation_model,
+        }));
+      })
+      .catch(() => {
+        // Backend not available yet — keep defaults
+      });
+  }, []);
+
+  useEffect(() => {
+    if (pendingApprovalActions.length > 0) {
+      setApprovalOpen(true);
+    }
+  }, [pendingApprovalActions.length]);
+
+  // Reopen the selected run within the same browser tab, including pending reviews.
+  useEffect(() => {
+    const storedRunId = readActiveRunId();
+    if (!storedRunId) {
+      return;
+    }
+    const version = selection.current;
+    const restoreRunId = storedRunId;
+    let cancelled = false;
+    async function restoreRun() {
+      try {
+        const [
+          restoredRun,
+          restoredEvents,
+          restoredGraph,
+          restoredActions,
+          restoredCommands,
+          restoredResult,
+        ] = await Promise.all([
+          fetchRun(restoreRunId),
+          fetchRunEvents(restoreRunId),
+          fetchRunGraph(restoreRunId).catch(() => []),
+          fetchRunActions(restoreRunId).catch(() => []),
+          fetchCommandResults(restoreRunId).catch(() => []),
+          fetchRunResult(restoreRunId).catch(() => null),
+        ]);
+        if (cancelled || selection.current !== version) {
+          return;
+        }
+        selectedRun.current = restoredRun.run_id;
+        setApiRun(restoredRun);
+        setTimelineEvents(restoredEvents.map(eventFromApi));
+        setGraphNodes(enrichGraphFromEvents(restoredGraph, restoredEvents, restoredRun.mode));
+        setNotice(restoredRun.summary);
+        setApiActions(restoredActions);
+        setCommandResults(restoredCommands);
+        setRunResult(restoredResult);
+        setEvaluationIssues(restoredResult ? issuesFromRunResult(restoredResult) : []);
+      } catch (error) {
+        if (cancelled || selection.current !== version) {
+          return;
+        }
+        if (isNotFoundError(error)) {
+          clearStaleRun(
+            restoreRunId,
+            `Run ${restoreRunId} is no longer available in the backend process. The backend may have restarted; start a new run or inspect saved outputs on disk.`,
+          );
+          return;
+        }
+        const message = error instanceof Error ? error.message : "restore failed";
+        setNotice(`Could not restore previous run: ${message}`);
+      }
+    }
+    void restoreRun();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useRunStream(activeRunId, event => {
+    setTimelineEvents(events => events.some(item => item.id === event.event_id)
+      ? events : [eventFromApi(event), ...events]);
+  }, ({ run, graph, actions, commands, result }) => {
+    if (selectedRun.current !== run.run_id) return;
+    setApiRun(run);
+    setGraphNodes(graph);
+    setApiActions(actions);
+    setCommandResults(commands);
+    setRunResult(result);
+    setEvaluationIssues(result ? issuesFromRunResult(result) : []);
+  }, id => clearStaleRun(id, "This run is no longer available."));
+
+  function addTimelineEvent(message: string, status: WorkflowStatus = "running") {
+    setTimelineEvents((events) => [
+      {
+        id: `local-${Date.now()}`,
+        time: new Date().toLocaleTimeString([], {
+          hour: "2-digit",
+          minute: "2-digit",
+          second: "2-digit",
+        }),
+        agent: "Workbench",
+        eventType: "ui_action",
+        message,
+        status,
+      },
+      ...events,
+    ]);
+  }
+
   function updateRunForm<K extends keyof RunFormState>(
     key: K,
     value: RunFormState[K],
   ) {
+    editedForm.current = true;
     setRunForm((current) => ({ ...current, [key]: value }));
   }
 
   function handleModeChange(mode: "reproduce" | "productize") {
     updateRunForm("mode", mode);
-  }
-
-  function resetWorkspace() {
-    setApiRun(null);
-    clearActiveRunId();
-    setRunForm((current) => ({ ...current, pdf_path: "", pdf_paths: [] }));
-    setPlanState(planSteps);
-    setGraphNodes([]);
-    setTimelineEvents([]);
-    setSelectedNavId("paper");
-    setUploadedFileName("");
-    setNotice("New workspace ready. Upload a PDF and create a backend run.");
-    setRunResult(null);
-    setEvaluationIssues([]);
-    setCommandResults([]);
-    setApprovalBusyId("");
+    if (apiRun) openNewRun();
   }
 
   function openNewRun() {
-    resetWorkspace();
+    if (apiRun) {
+      setUploadedFileName("");
+      setRunForm(current => ({ ...current, pdf_path: "", pdf_paths: [] }));
+    }
+    setNotice("Choose a paper and configure the run.");
     setNewRunDrawerOpen(true);
   }
 
@@ -551,10 +435,15 @@ export function WorkspaceShell() {
 
   async function handleFileUpload(event: ChangeEvent<HTMLInputElement>) {
     const files = Array.from(event.target.files ?? []);
+    event.target.value = "";
     if (!files.length) return;
     const invalidFile = files.find((file) => !file.name.toLowerCase().endsWith(".pdf"));
     if (invalidFile) {
       setNotice("Only PDF files are supported.");
+      return;
+    }
+    if (files.some((file) => file.size > 100 * 1024 * 1024)) {
+      setNotice("Each PDF must be 100 MB or smaller.");
       return;
     }
     setUploadingPdf(true);
@@ -609,7 +498,7 @@ export function WorkspaceShell() {
     setNotice("Saving LLM configuration...");
     try {
       await saveLlmConfig({
-        api_key: runForm.api_key,
+        api_key: "",
         base_url: runForm.base_url,
         model: runForm.model,
         implementation_model: runForm.implementation_model,
@@ -633,6 +522,7 @@ export function WorkspaceShell() {
       setNotice("Upload a PDF file first. The backend agent pipeline needs a readable PDF.");
       return;
     }
+    ++selection.current;
     setCreatingRun(true);
     setNotice("Starting PaperPilot agents through FastAPI...");
     try {
@@ -653,9 +543,9 @@ export function WorkspaceShell() {
         fetchCommandResults(run.run_id).catch(() => []),
         fetchRunResult(run.run_id).catch(() => null),
       ]);
+      selectedRun.current = run.run_id;
       setApiRun(run);
-      rememberActiveRun(run);
-      setPlanState(planForRunStatus(run));
+      writeActiveRunId(run.run_id);
       setGraphNodes(enrichGraphFromEvents(runGraph, runEvents, run.mode));
       setTimelineEvents(runEvents.map(eventFromApi));
       setApiActions(runActions ?? []);
@@ -708,24 +598,6 @@ export function WorkspaceShell() {
       return;
     }
     void refreshCurrentRun(apiRun.run_id);
-  }
-
-  function approvePlan() {
-    setNotice(
-      apiRun
-        ? "Plan review acknowledged. Backend agent execution continues from server events."
-        : "Plan review acknowledged locally.",
-    );
-    addTimelineEvent("Editable plan review acknowledged.", "success");
-  }
-
-  function togglePlanStep(stepId: string) {
-    setPlanState((steps) =>
-      steps.map((step) =>
-        step.id === stepId ? { ...step, enabled: !step.enabled } : step,
-      ),
-    );
-    setNotice("Plan step toggled.");
   }
 
   async function handleApproveAction(actionId: string) {
@@ -809,10 +681,8 @@ export function WorkspaceShell() {
     try {
       const result = await executeProductizeProposal(apiRun.run_id, proposalIndex, {
         api_key: runForm.api_key,
-        base_url: runForm.base_url,
-        model: runForm.model,
-        mock_mode: runForm.mock_mode,
       });
+      if (selectedRun.current !== apiRun.run_id) return;
       setRunResult(result);
       setEvaluationIssues(issuesFromRunResult(result));
       setActiveWorkbenchTab("product");
@@ -827,6 +697,8 @@ export function WorkspaceShell() {
   }
 
   async function refreshCurrentRun(runId: string, options: { quiet?: boolean } = {}) {
+    if (options.quiet && selectedRun.current !== runId) return;
+    const version = ++selection.current;
     if (!options.quiet) {
       setNotice("Refreshing backend run state...");
     }
@@ -846,11 +718,12 @@ export function WorkspaceShell() {
         fetchCommandResults(runId).catch(() => []),
         fetchRunResult(runId).catch(() => null),
       ]);
+      if (version !== selection.current) return;
+      selectedRun.current = nextRun.run_id;
       setApiRun(nextRun);
-      rememberActiveRun(nextRun);
+      writeActiveRunId(nextRun.run_id);
       setTimelineEvents(nextEvents.map(eventFromApi));
       setGraphNodes(enrichGraphFromEvents(nextGraph, nextEvents, nextRun.mode));
-      setPlanState(planForRunStatus(nextRun));
       setApiActions(nextActions);
       setCommandResults(nextCommands);
       setRunResult(nextResult);
@@ -876,6 +749,7 @@ export function WorkspaceShell() {
       <TopBar
         run={topBarRun}
         onNewRun={openNewRun}
+        onSelectRun={(id) => { showWorkflow(); void refreshCurrentRun(id); }}
         onModeChange={handleModeChange}
       />
 
@@ -893,7 +767,6 @@ export function WorkspaceShell() {
         <CenterWorkspace
           mode={currentMode}
           notice={notice}
-          planState={planState}
           timelineEvents={timelineEvents}
           runStatus={apiRun?.status ?? "pending"}
           hasRun={Boolean(apiRun)}
@@ -902,8 +775,6 @@ export function WorkspaceShell() {
           activeNavId={selectedNavId}
           sectionContext={sectionContext}
           onTabChange={setActiveWorkbenchTab}
-          onTogglePlanStep={togglePlanStep}
-          onApprovePlan={approvePlan}
           onContinueRun={continueRun}
           onOpenRunDrawer={() => setNewRunDrawerOpen(true)}
           onShowWorkflow={showWorkflow}
@@ -942,6 +813,7 @@ export function WorkspaceShell() {
 
       <RunIntakeDrawer
         open={newRunDrawerOpen}
+        notice={notice}
         runForm={runForm}
         creatingRun={creatingRun}
         testingConnection={testingConnection}
@@ -957,179 +829,4 @@ export function WorkspaceShell() {
       />
     </main>
   );
-}
-
-function computeElapsed(createdAt?: string): string {
-  if (!createdAt) return "00:00:00";
-  const start = new Date(createdAt).getTime();
-  const diff = Math.max(0, Date.now() - start);
-  const h = Math.floor(diff / 3600000);
-  const m = Math.floor((diff % 3600000) / 60000);
-  const s = Math.floor((diff % 60000) / 1000);
-  return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
-}
-
-function buildNavItems({
-  run,
-  form,
-  paperInput,
-  repoInput,
-  productGoal,
-  targetUser,
-}: {
-  run: ApiRun | null;
-  form: RunFormState;
-  paperInput: string;
-  repoInput: string;
-  productGoal: string;
-  targetUser: string;
-}): ProjectNavItem[] {
-  const hasPaper = Boolean(paperInput.trim());
-  const hasRepo = Boolean(repoInput.trim());
-  const productMeta = [targetUser, productGoal].filter(Boolean).join(" / ");
-  return [
-    {
-      id: "paper",
-      label: hasPaper ? compactLabel(paperInput) : "No paper selected",
-      meta: hasPaper ? "paper input ready" : "upload a PDF",
-      status: hasPaper ? "success" : "pending",
-    },
-    {
-      id: "repo",
-      label: hasRepo ? compactLabel(repoInput) : "No repository selected",
-      meta: hasRepo ? "repository input ready" : "add GitHub URL or local repo path",
-      status: hasRepo ? "success" : "pending",
-    },
-    {
-      id: "run",
-      label: run?.run_id ?? "No backend run yet",
-      meta: run ? `${run.mode} workflow` : `${form.mode} draft`,
-      status: run?.status ?? "pending",
-    },
-    {
-      id: "product",
-      label: productGoal ? compactLabel(productGoal) : "Product goal",
-      meta: productMeta || "optional for productize mode",
-      status: productGoal ? "revised" : "pending",
-    },
-  ];
-}
-
-function compactLabel(value: string) {
-  const trimmed = value.trim();
-  if (trimmed.length <= 36) {
-    return trimmed;
-  }
-  return `${trimmed.slice(0, 33)}...`;
-}
-
-function appendUniquePaths(existing: string[], additions: string[]): string[] {
-  return Array.from(new Set([...existing, ...additions].filter(Boolean)));
-}
-
-function planFromRun(run: ApiRun): PlanStep[] {
-  // Each plan label becomes a step. Step status is derived from the run's
-  // overall status; the graph panel renders the fine-grained node status.
-  return run.plan.map((label, index) => ({
-    id: `${run.run_id}-plan-${index}`,
-    label,
-    enabled: true,
-    status:
-      index === 0
-        ? ("running" as const)
-        : label.toLowerCase().includes("review")
-          ? ("waiting_review" as const)
-          : ("pending" as const),
-  }));
-}
-
-function planForRunStatus(run: ApiRun): PlanStep[] {
-  if (run.status === "success") {
-    return run.plan.map((label, index) => ({
-      id: `${run.run_id}-plan-${index}`,
-      label,
-      enabled: true,
-      status: "success" as const,
-    }));
-  }
-  if (run.status === "failed") {
-    return run.plan.map((label, index) => ({
-      id: `${run.run_id}-plan-${index}`,
-      label,
-      enabled: true,
-      status: "failed" as const,
-    }));
-  }
-  return planFromRun(run);
-}
-
-function describeActionError(error: unknown): string {
-  if (error instanceof ApiRequestError) {
-    if (typeof error.detail === "object" && error.detail !== null) {
-      const detail = error.detail as Record<string, unknown>;
-      if (typeof detail.message === "string") {
-        return detail.message;
-      }
-      if (typeof detail.blocked_reason === "string") {
-        return detail.blocked_reason;
-      }
-    }
-    return error.message || `API returned ${error.status}`;
-  }
-  return error instanceof Error ? error.message : "action failed";
-}
-
-function formatCommandResults(results: ApiCommandRunResult[]): string {
-  if (!results.length) {
-    return "";
-  }
-  return results
-    .map((result, index) => {
-      const lines = [
-        `$ ${result.command}`,
-        `cwd: ${result.cwd}`,
-        `mode: ${result.mode}`,
-        `risk: ${result.risk_level}`,
-        `executed: ${String(result.executed)}`,
-        `exit_code: ${result.exit_code ?? "not available"}`,
-      ];
-      if (result.blocked_reason) {
-        lines.push(`blocked_reason: ${result.blocked_reason}`);
-      }
-      if (result.stdout) {
-        lines.push("", "stdout:", result.stdout.trimEnd());
-      }
-      if (result.stderr) {
-        lines.push("", "stderr:", result.stderr.trimEnd());
-      }
-      return [`# Command result ${index + 1}`, ...lines].join("\n");
-    })
-    .join("\n\n");
-}
-
-function buildResultSummary(
-  runResult: ApiRunResult | null,
-  actions: ApiAction[],
-  commands: ApiCommandRunResult[],
-): Record<string, unknown> | null {
-  if (!runResult && !actions.length && !commands.length) {
-    return null;
-  }
-  return {
-    run: runResult,
-    actions: actions.map((action) => ({
-      action_id: action.action_id,
-      tool: action.tool,
-      status: action.status,
-      execution_status: action.execution_status,
-      command: action.edited_command || action.command || undefined,
-      cwd: action.cwd || undefined,
-      patch_id: action.patch_id || undefined,
-      path: action.path || undefined,
-      result: Object.keys(action.execution_result ?? {}).length
-        ? action.execution_result
-        : undefined,
-    })),
-    commands,
-  };
 }

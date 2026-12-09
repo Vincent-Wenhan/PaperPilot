@@ -134,8 +134,8 @@ describe("workspace demo fallback", () => {
 
     await waitFor(() => {
       expect(fetchMock).toHaveBeenCalledWith(
-        "http://localhost:8000/api/actions/act_execute/execute",
-        { method: "POST" },
+        "http://127.0.0.1:8000/api/actions/act_execute/execute",
+        expect.objectContaining({ method: "POST" }),
       );
     });
     await waitFor(() => {
@@ -153,12 +153,12 @@ describe("workspace demo fallback", () => {
     expect(await screen.findByText(/No backend run yet/)).toBeVisible();
     expect(window.localStorage.getItem("paperpilot.activeRunId")).toBeNull();
     expect(fetchMock).not.toHaveBeenCalledWith(
-      "http://localhost:8000/api/runs/run_legacy",
+      "http://127.0.0.1:8000/api/runs/run_legacy",
       expect.anything(),
     );
   });
 
-  it("does not restore non-running runs from sessionStorage", async () => {
+  it("restores a pending review in the same tab", async () => {
     const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
       if (url.endsWith("/api/llm/config")) {
@@ -197,9 +197,9 @@ describe("workspace demo fallback", () => {
 
     render(<WorkspaceShell />);
 
-    expect((await screen.findAllByText(/Previous run run_review is not running anymore/)).length).toBeGreaterThan(0);
-    expect(screen.getByText(/No backend run yet/)).toBeVisible();
-    expect(window.sessionStorage.getItem("paperpilot.activeRunId")).toBeNull();
+    expect((await screen.findAllByText("run_review")).length).toBeGreaterThan(0);
+    expect(screen.queryByText(/No backend run yet/)).not.toBeInTheDocument();
+    expect(window.sessionStorage.getItem("paperpilot.activeRunId")).toBe("run_review");
   });
 
   it("appends productize PDF uploads and submits all selected paths", async () => {
@@ -313,7 +313,7 @@ describe("workspace demo fallback", () => {
     });
     vi.stubGlobal("fetch", fetchMock);
 
-    const { container } = render(<WorkspaceShell />);
+    render(<WorkspaceShell />);
     const user = userEvent.setup();
 
     await user.selectOptions(
@@ -323,7 +323,7 @@ describe("workspace demo fallback", () => {
     await user.click(screen.getByRole("button", { name: "New Run" }));
     expect(await screen.findByRole("heading", { name: "New Run" })).toBeVisible();
 
-    const fileInput = container.querySelector('input[type="file"]') as HTMLInputElement;
+    const fileInput = document.querySelector('input[type="file"]') as HTMLInputElement;
     expect(fileInput).not.toBeNull();
     expect(fileInput.multiple).toBe(true);
 
@@ -349,7 +349,7 @@ describe("workspace demo fallback", () => {
 
     await waitFor(() => {
       expect(fetchMock).toHaveBeenCalledWith(
-        "http://localhost:8000/api/runs/run_productize/productize/proposals/1/execute",
+        "http://127.0.0.1:8000/api/runs/run_productize/productize/proposals/1/execute",
         expect.objectContaining({
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -360,11 +360,7 @@ describe("workspace demo fallback", () => {
     const executeCall = fetchMock.mock.calls.find(([url]) =>
       String(url).endsWith("/api/runs/run_productize/productize/proposals/1/execute"),
     );
-    expect(JSON.parse(String(executeCall?.[1]?.body))).toMatchObject({
-      base_url: "https://api.openai.com/v1",
-      model: "gpt-4o-mini",
-      mock_mode: false,
-    });
+    expect(JSON.parse(String(executeCall?.[1]?.body))).toEqual({ api_key: "" });
     expect(await screen.findByText("Selected proposal")).toBeVisible();
     expect(screen.getByText("Proposal B")).toBeVisible();
   });

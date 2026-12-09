@@ -1,6 +1,6 @@
 "use client";
 
-import type { AgentEvent, PlanStep, RunMode, WorkflowStatus } from "@/lib/workbench-types";
+import type { AgentEvent, RunMode, WorkflowStatus } from "@/lib/workbench-types";
 import type { EvaluationIssue } from "@/components/productize/evaluation-issues";
 import { IssueCard } from "@/components/productize/evaluation-issues";
 import type { ApiProductProposal, ApiRevisionAction, ApiRunResult } from "@/lib/api";
@@ -35,7 +35,6 @@ export type WorkspaceSectionContext = {
 type CenterWorkspaceProps = {
   mode: RunMode;
   notice: string;
-  planState: PlanStep[];
   timelineEvents: AgentEvent[];
   runStatus: WorkflowStatus;
   hasRun: boolean;
@@ -44,8 +43,6 @@ type CenterWorkspaceProps = {
   activeNavId: string;
   sectionContext: WorkspaceSectionContext;
   onTabChange: (tab: WorkbenchTabId) => void;
-  onTogglePlanStep: (stepId: string) => void;
-  onApprovePlan: () => void;
   onContinueRun: () => void;
   onOpenRunDrawer: () => void;
   onShowWorkflow: () => void;
@@ -59,7 +56,6 @@ type CenterWorkspaceProps = {
 export function CenterWorkspace({
   mode,
   notice,
-  planState,
   timelineEvents,
   runStatus,
   hasRun,
@@ -68,8 +64,6 @@ export function CenterWorkspace({
   activeNavId,
   sectionContext,
   onTabChange,
-  onTogglePlanStep,
-  onApprovePlan,
   onContinueRun,
   onOpenRunDrawer,
   onShowWorkflow,
@@ -79,9 +73,6 @@ export function CenterWorkspace({
   runResult,
   evaluationIssues,
 }: CenterWorkspaceProps) {
-  void planState;
-  void onTogglePlanStep;
-  void onApprovePlan;
   const showSectionPanel = activeNavId !== "run";
 
   return (
@@ -108,8 +99,11 @@ export function CenterWorkspace({
                 {hasRun ? (
                   <WorkflowGraph nodes={graphNodes} />
                 ) : (
-                  <div className="empty-state">
-                    No backend run yet. Upload a PDF and create a run to see pipeline progress.
+                  <div className="workflow-start">
+                    <FileStack size={30} strokeWidth={1.4} aria-hidden="true" />
+                    <h2>Start with a paper</h2>
+                    <p>No backend run yet. Choose a PDF to plan a reproduction or design a prototype.</p>
+                    <button className="command-button primary" type="button" onClick={onOpenRunDrawer}>Choose a paper</button>
                   </div>
                 )}
               </section>

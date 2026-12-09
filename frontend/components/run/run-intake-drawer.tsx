@@ -1,6 +1,7 @@
 "use client";
 
 import type { ChangeEvent, FormEvent } from "react";
+import * as Dialog from "@radix-ui/react-dialog";
 import { useRef } from "react";
 import { Play, Save, Upload, X } from "lucide-react";
 
@@ -9,6 +10,7 @@ import type { RunMode } from "@/lib/workbench-types";
 
 type RunIntakeDrawerProps = {
   open: boolean;
+  notice: string;
   runForm: RunFormState;
   creatingRun: boolean;
   testingConnection: boolean;
@@ -25,6 +27,7 @@ type RunIntakeDrawerProps = {
 
 export function RunIntakeDrawer({
   open,
+  notice,
   runForm,
   creatingRun,
   testingConnection,
@@ -40,13 +43,18 @@ export function RunIntakeDrawer({
 }: RunIntakeDrawerProps) {
   const fileInputRef = useRef<HTMLInputElement>(null);
 
-  if (!open) return null;
+  const trigger = useRef<HTMLElement | null>(null);
 
   return (
-    <div className="drawer-overlay" onClick={onClose}>
-      <div className="drawer" onClick={(e) => e.stopPropagation()}>
+    <Dialog.Root open={open} onOpenChange={(value) => { if (!value) onClose(); }}>
+      <Dialog.Portal>
+      <Dialog.Overlay className="drawer-overlay" />
+      <Dialog.Content className="drawer" aria-describedby={undefined}
+        onOpenAutoFocus={() => { trigger.current = document.activeElement as HTMLElement; }}
+        onCloseAutoFocus={(event) => { event.preventDefault(); trigger.current?.focus(); }}>
+
         <div className="drawer-header">
-          <h2>New Run</h2>
+          <Dialog.Title>New Run</Dialog.Title>
           <button className="icon-button" type="button" onClick={onClose} title="Close">
             <X size={17} />
           </button>
@@ -56,7 +64,8 @@ export function RunIntakeDrawer({
           <div className="form-row">
             <label>
               <span>Mode</span>
-              <select
+              <select aria-label="Mode"
+                disabled={uploadingPdf || creatingRun}
                 value={runForm.mode}
                 onChange={(event) =>
                   onFormUpdate("mode", event.target.value as RunMode)
@@ -110,14 +119,14 @@ export function RunIntakeDrawer({
             <input
               value={runForm.github_url}
               onChange={(event) => onFormUpdate("github_url", event.target.value)}
-              placeholder="GitHub URL or local repo path"
+              placeholder="https://github.com/owner/repository"
             />
           </label>
 
           <div className="form-row">
             <label>
               <span>Hardware</span>
-              <select
+              <select aria-label="Hardware"
                 value={runForm.hardware}
                 onChange={(event) => onFormUpdate("hardware", event.target.value)}
               >
@@ -139,7 +148,7 @@ export function RunIntakeDrawer({
           {runForm.mode === "reproduce" && (
             <label>
               <span>Goal</span>
-              <select
+              <select aria-label="Goal"
                 value={runForm.goal}
                 onChange={(event) => onFormUpdate("goal", event.target.value)}
               >
@@ -170,7 +179,7 @@ export function RunIntakeDrawer({
             <>
               <label>
                 <span>Preferred Type</span>
-                <select
+                <select aria-label="Preferred Type"
                   value={runForm.preferred_type}
                   onChange={(event) =>
                     onFormUpdate("preferred_type", event.target.value)
@@ -221,7 +230,7 @@ export function RunIntakeDrawer({
           </label>
 
           <label>
-            <span>API Key (session only — never saved)</span>
+            <span>API key for this session</span>
             <input
               type="password"
               value={runForm.api_key}
@@ -276,15 +285,17 @@ export function RunIntakeDrawer({
             onClick={onSaveConfig}
           >
             <Save size={14} />
-            {savingConfig ? "Saving..." : "Save Config"}
+            {savingConfig ? "Saving..." : "Save model settings"}
           </button>
 
-          <button className="command-button primary" disabled={creatingRun} type="submit">
+          <p role="status" className="intake-notice">{notice}</p>
+          <button className="command-button primary" disabled={creatingRun || uploadingPdf} type="submit">
             <Play size={15} />
             {creatingRun ? "Starting..." : "Run Agents"}
           </button>
         </form>
-      </div>
-    </div>
+      </Dialog.Content>
+      </Dialog.Portal>
+    </Dialog.Root>
   );
 }

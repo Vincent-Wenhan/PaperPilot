@@ -8,7 +8,7 @@ import {
   Terminal,
   type LucideIcon,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 
 import {
   approvalRequest,
@@ -27,6 +27,7 @@ import type {
 } from "@/lib/workbench-types";
 import { StatusPill } from "@/components/status-pill";
 import {
+  API_BASE,
   artifactFromApi,
   fetchArtifacts,
   fetchFileContent,
@@ -63,7 +64,7 @@ export function InspectorPanel({
   events?: AgentEvent[];
   refreshToken?: string;
   runId: string;
-  runStatus?: "pending" | "running" | "success" | "waiting_review" | "failed" | "revised";
+  runStatus?: "cancelled" | "pending" | "running" | "success" | "waiting_review" | "failed" | "revised";
   preview?: boolean;
 }) {
   const [activeTab, setActiveTab] = useState<InspectorTab>("code");
@@ -71,9 +72,15 @@ export function InspectorPanel({
   const [artifactRows, setArtifactRows] = useState(preview ? mockArtifacts : []);
   const [apiFiles, setApiFiles] = useState<ApiFileNode[]>([]);
   const [apiFileContent, setApiFileContent] = useState("");
+  const [fileNotice, setFileNotice] = useState("");
+  const [listError, setListError] = useState("");
+  const [filePages, setFilePages] = useState(1);
+  const [artifactPages, setArtifactPages] = useState(1);
+  const [hasMoreFiles, setHasMoreFiles] = useState(false);
+  const [hasMoreArtifacts, setHasMoreArtifacts] = useState(false);
   const [apiPatches, setApiPatches] = useState<ApiPatch[]>([]);
   const [apiActions, setApiActions] = useState<ApiAction[]>([]);
-  const [derivedToolCalls, setDerivedToolCalls] = useState<WorkbenchToolCallEvent[]>([]);
+
   const [patchStatus, setPatchStatus] = useState<
     "waiting_review" | "success" | "failed" | "revised"
   >("waiting_review");
@@ -99,7 +106,7 @@ export function InspectorPanel({
   const activePatch = apiPatches[0] ?? null;
 
   // Derive tool calls from events
-  useEffect(() => {
+  const derivedToolCalls = useMemo(() => {
     const calls: WorkbenchToolCallEvent[] = events
       .filter((e) => e.eventType === "tool_call" || e.eventType === "tool_result")
       .map((e) => ({
@@ -127,7 +134,7 @@ export function InspectorPanel({
         byPrefix.set(base, { ...call });
       }
     }
-    setDerivedToolCalls([...byPrefix.values()]);
+    return [...byPrefix.values()];
   }, [events]);
 
   useEffect(() => {
@@ -141,9 +148,15 @@ export function InspectorPanel({
       setActiveFileId(preview ? codeFiles[0]?.id ?? "" : "");
       return () => { cancelled = true; };
     }
-    Promise.all([fetchArtifacts(runId), fetchFiles(runId)])
+    Promise.all([
+      Promise.all(Array.from({ length: artifactPages }, (_, page) => fetchArtifacts(runId, page * 80))).then(pages => pages.flat()),
+      Promise.all(Array.from({ length: filePages }, (_, page) => fetchFiles(runId, page * 200))).then(pages => pages.flat()),
+    ])
       .then(([apiArtifacts, files]) => {
         if (cancelled) return;
+        setListError("");
+        setHasMoreFiles(files.length === filePages * 200);
+        setHasMoreArtifacts(apiArtifacts.length === artifactPages * 80);
         setArtifactRows(apiArtifacts.map(artifactFromApi));
         setApiFiles(files);
         setActiveFileId((current) => {
@@ -153,12 +166,19 @@ export function InspectorPanel({
           return preferredCodeFile(files)?.path ?? "";
         });
       })
-      .catch(() => {
+      .catch((error) => {
         if (cancelled || preview) return;
+        setListError(error instanceof Error ? error.message : "Files could not be loaded.");
         setArtifactRows([]);
         setApiFiles([]);
         setActiveFileId("");
       });
+    return () => { cancelled = true; };
+  }, [preview, refreshToken, runId, filePages, artifactPages]);
+
+  useEffect(() => {
+    if (!runId) return;
+    let cancelled = false;
     fetchPatches(runId)
       .then((patches) => { if (!cancelled) setApiPatches(patches as ApiPatch[]); })
       .catch(() => { if (!cancelled && !preview) setApiPatches([]); });
@@ -174,6 +194,11 @@ export function InspectorPanel({
       setActiveFileId((current) => current || codeFiles[0]?.id || "");
       return;
     }
+    setFilePages(1);
+    setArtifactPages(1);
+    setHasMoreFiles(false);
+    setHasMoreArtifacts(false);
+    setListError("");
     setArtifactRows([]);
     setApiFiles([]);
     setApiFileContent("");
@@ -188,12 +213,16 @@ export function InspectorPanel({
       return;
     }
     let cancelled = false;
+    setApiFileContent("");
+    setFileNotice("Loading file…");
     fetchFileContent(runId, activeApiFile.path)
       .then((file) => {
-        if (!cancelled) setApiFileContent(file.content);
+        if (cancelled) return;
+        setApiFileContent(file.content);
+        setFileNotice(file.truncated ? "Showing the first 80,000 characters." : "");
       })
-      .catch(() => {
-        if (!cancelled) setApiFileContent("");
+      .catch((error) => {
+        if (!cancelled) setFileNotice(error instanceof Error ? error.message : "File unavailable.");
       });
     return () => { cancelled = true; };
   }, [activeApiFile, preview, runId]);
@@ -253,7 +282,19 @@ export function InspectorPanel({
       </div>
 
       <div className="inspector-content">
-        {activeTab === "artifacts" && <ArtifactsPanel artifactRows={artifactRows} />}
+        {listError && <p role="alert" className="inspector-feedback">{listError}</p>}
+        {activeTab === "code" && activeApiFile && fileNotice && <p role="status" className="inspector-feedback">{fileNotice}</p>}
+        {activeTab === "code" && activeApiFile && <a className="file-download" href={
+          API_BASE + "/api/files/" + runId + "/download?" + new URLSearchParams({path: activeApiFile.path})
+        }>Download file</a>}
+        {activeTab === "code" && hasMoreFiles && <button className="file-download" type="button" onClick={() => setFilePages(n => n + 1)}>Load more files</button>}
+        {activeTab === "artifacts" && hasMoreArtifacts && <button className="file-download" type="button" onClick={() => setArtifactPages(n => n + 1)}>Load more artifacts</button>}
+        {activeTab === "artifacts" && <ArtifactsPanel artifactRows={artifactRows} onOpen={preview ? undefined : (item) => {
+          setApiFiles((files) => files.some(f => f.path === item.path) ? files :
+            [...files, { path: item.path, name: item.name, kind: "file", size_bytes: 0 }]);
+          setActiveFileId(item.path);
+          setActiveTab("code");
+        }} />}
 
         {activeTab === "code" && (
           <CodePanel

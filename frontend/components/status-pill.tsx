@@ -1,6 +1,7 @@
 import type { WorkflowStatus } from "@/lib/workbench-types";
 
 const statusLabels: Record<WorkflowStatus, string> = {
+  cancelled: "Cancelled",
   pending: "Pending",
   running: "Running",
   success: "Success",

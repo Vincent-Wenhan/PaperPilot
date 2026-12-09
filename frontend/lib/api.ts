@@ -1,7 +1,7 @@
 import type { ArtifactItem, AgentEvent, WorkflowStatus } from "@/lib/workbench-types";
 
 export const API_BASE =
-  process.env.NEXT_PUBLIC_PAPERPILOT_API_BASE ?? "http://localhost:8000";
+  (process.env.NEXT_PUBLIC_PAPERPILOT_API_BASE || "http://127.0.0.1:8000").replace(/\/$/, "");
 
 export type ApiRun = {
   run_id: string;
@@ -39,6 +39,7 @@ export type ApiRunCreateRequest = {
 };
 
 export type ApiLlmConfig = {
+  configured?: boolean;
   api_key: string;
   base_url: string;
   model: string;
@@ -68,6 +69,7 @@ export type ApiLlmConnectionResult = {
 };
 
 export type ApiEvent = {
+  sequence?: number;
   event_id: string;
   run_id: string;
   node: string;
@@ -219,237 +221,62 @@ export type ApiGraphNode = {
   }>;
 };
 
-export async function uploadPdf(file: File): Promise<{ pdf_path: string }> {
-  const formData = new FormData();
-  formData.append("file", file);
-  const response = await fetch(`${API_BASE}/api/upload/pdf`, {
+async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
+  const response = await fetch(API_BASE + path, { cache: "no-store", ...options });
+  if (!response.ok) {
+    const text = await response.text();
+    let detail: any;
+    try {
+      const body = JSON.parse(text);
+      detail = body.error ?? body.detail;
+    } catch {
+      detail = text;
+    }
+    const message = typeof detail === "string" ? detail
+      : Array.isArray(detail) ? detail.map(item => item.msg).join(", ")
+      : detail?.message;
+    throw new ApiRequestError(message || `Request failed (HTTP ${response.status})`, response.status, detail);
+  }
+  return response.json() as Promise<T>;
+}
+
+function post<T>(path: string, body?: unknown) {
+  return request<T>(path, {
     method: "POST",
-    body: formData,
-  });
-  if (!response.ok) {
-    throw new Error(`PDF upload failed with ${response.status}`);
-  }
-  return response.json() as Promise<{ pdf_path: string }>;
-}
-
-export async function fetchLlmConfig(): Promise<ApiLlmConfig> {
-  const response = await fetch(`${API_BASE}/api/llm/config`, {
-    cache: "no-store",
-  });
-  if (!response.ok) {
-    throw new Error(`LLM config API returned ${response.status}`);
-  }
-  return response.json() as Promise<ApiLlmConfig>;
-}
-
-export async function saveLlmConfig(config: ApiLlmConfig): Promise<ApiLlmConfig> {
-  const response = await fetch(`${API_BASE}/api/llm/config`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(config),
-  });
-  if (!response.ok) {
-    throw new Error(`LLM config save failed with ${response.status}`);
-  }
-  return response.json() as Promise<ApiLlmConfig>;
-}
-
-export async function fetchWorkbenchSnapshot() {
-  const response = await fetch(`${API_BASE}/api/workbench/mock`, {
-    cache: "no-store",
-  });
-  if (!response.ok) {
-    throw new Error(`Workbench API returned ${response.status}`);
-  }
-  return response.json() as Promise<ApiWorkbenchSnapshot>;
-}
-
-export async function createRun(request: ApiRunCreateRequest) {
-  const response = await fetch(`${API_BASE}/api/runs`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(request),
-  });
-  if (!response.ok) {
-    throw new Error(`Run creation failed with ${response.status}`);
-  }
-  return response.json() as Promise<ApiRun>;
-}
-
-async function apiError(response: Response, fallback: string): Promise<ApiRequestError> {
-  let detail: unknown = "";
-  try {
-    const body = await response.json();
-    detail = body.detail ?? body;
-  } catch {
-    detail = await response.text().catch(() => "");
-  }
-  const message =
-    typeof detail === "string"
-      ? detail
-      : fallback;
-  return new ApiRequestError(message, response.status, detail);
-}
-
-export async function fetchRun(runId: string) {
-  const response = await fetch(`${API_BASE}/api/runs/${runId}`, {
-    cache: "no-store",
-  });
-  if (!response.ok) {
-    throw await apiError(response, `Run API returned ${response.status}`);
-  }
-  return response.json() as Promise<ApiRun>;
-}
-
-export async function fetchRunEvents(runId: string) {
-  const response = await fetch(`${API_BASE}/api/runs/${runId}/events`, {
-    cache: "no-store",
-  });
-  if (!response.ok) {
-    throw await apiError(response, `Run events API returned ${response.status}`);
-  }
-  return response.json() as Promise<ApiEvent[]>;
-}
-
-export async function fetchRunGraph(runId: string) {
-  const response = await fetch(`${API_BASE}/api/runs/${runId}/graph`, {
-    cache: "no-store",
-  });
-  if (!response.ok) {
-    throw await apiError(response, `Run graph API returned ${response.status}`);
-  }
-  return response.json() as Promise<ApiGraphNode[]>;
-}
-
-export async function testLlmConnection(request: ApiLlmConnectionRequest) {
-  const response = await fetch(`${API_BASE}/api/llm/test`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(request),
-  });
-  if (!response.ok) {
-    throw new Error(`LLM test API returned ${response.status}`);
-  }
-  return response.json() as Promise<ApiLlmConnectionResult>;
-}
-
-export async function fetchArtifacts(runId: string) {
-  const response = await fetch(`${API_BASE}/api/artifacts/${runId}`, {
-    cache: "no-store",
-  });
-  if (!response.ok) {
-    throw new Error(`Artifact API returned ${response.status}`);
-  }
-  return response.json() as Promise<ApiArtifact[]>;
-}
-
-export async function fetchFiles(runId: string) {
-  const response = await fetch(`${API_BASE}/api/files/${runId}`, {
-    cache: "no-store",
-  });
-  if (!response.ok) {
-    throw new Error(`Files API returned ${response.status}`);
-  }
-  return response.json() as Promise<ApiFileNode[]>;
-}
-
-export async function fetchFileContent(runId: string, path: string) {
-  const params = new URLSearchParams({ path });
-  const response = await fetch(`${API_BASE}/api/files/${runId}/content?${params}`, {
-    cache: "no-store",
-  });
-  if (!response.ok) {
-    throw new Error(`File content API returned ${response.status}`);
-  }
-  return response.json() as Promise<ApiFileContent>;
-}
-
-export async function fetchRunActions(runId: string) {
-  const response = await fetch(`${API_BASE}/api/runs/${runId}/actions`, {
-    cache: "no-store",
-  });
-  if (!response.ok) {
-    throw await apiError(response, `Run actions API returned ${response.status}`);
-  }
-  return response.json() as Promise<ApiAction[]>;
-}
-
-export async function fetchCommandResults(runId: string) {
-  const response = await fetch(`${API_BASE}/api/commands/${runId}/result`, {
-    cache: "no-store",
-  });
-  if (!response.ok) {
-    throw new Error(`Command results API returned ${response.status}`);
-  }
-  return response.json() as Promise<ApiCommandRunResult[]>;
-}
-
-export async function fetchPatches(runId: string) {
-  const response = await fetch(`${API_BASE}/api/patches/${runId}`, {
-    cache: "no-store",
-  });
-  if (!response.ok) {
-    throw new Error(`Patches API returned ${response.status}`);
-  }
-  return response.json();
-}
-
-export async function approveAction(actionId: string) {
-  const response = await fetch(`${API_BASE}/api/actions/${actionId}/approve`, {
-    method: "POST",
-  });
-  if (!response.ok) {
-    throw new Error(`Action approval failed with ${response.status}`);
-  }
-  return response.json();
-}
-
-export async function executeAction(actionId: string) {
-  const response = await fetch(`${API_BASE}/api/actions/${actionId}/execute`, {
-    method: "POST",
-  });
-  if (!response.ok) {
-    throw await apiError(response, `Action execution failed with ${response.status}`);
-  }
-  return response.json() as Promise<ApiActionExecutionResult>;
-}
-
-export async function requestRevision(runId: string, request: ApiRevisionRequest) {
-  const response = await fetch(`${API_BASE}/api/runs/${runId}/revision`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(request),
-  });
-  if (!response.ok) {
-    throw await apiError(response, `Revision request failed with ${response.status}`);
-  }
-  return response.json() as Promise<ApiRevisionResult>;
-}
-
-export async function rejectAction(actionId: string) {
-  const response = await fetch(`${API_BASE}/api/actions/${actionId}/reject`, {
-    method: "POST",
-  });
-  if (!response.ok) {
-    throw new Error(`Action rejection failed with ${response.status}`);
-  }
-  return response.json();
-}
-
-export async function editAction(actionId: string, editedCommand: string) {
-  const response = await fetch(`${API_BASE}/api/actions/${actionId}/edit`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      edited_command: editedCommand,
-      reason: "Edited from Workbench preview",
+    ...(body === undefined ? {} : {
+      headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
     }),
   });
-  if (!response.ok) {
-    throw new Error(`Action edit failed with ${response.status}`);
-  }
-  return response.json();
 }
+
+export function uploadPdf(file: File) {
+  const body = new FormData();
+  body.append("file", file);
+  return request<{ file_id: string; pdf_path: string }>("/api/upload/pdf", { method: "POST", body });
+}
+
+export const fetchLlmConfig = () => request<ApiLlmConfig>("/api/llm/config");
+export const saveLlmConfig = (config: ApiLlmConfig) => post<ApiLlmConfig>("/api/llm/config", config);
+export const testLlmConnection = (config: ApiLlmConnectionRequest) => post<ApiLlmConnectionResult>("/api/llm/test", config);
+export const fetchWorkbenchSnapshot = () => request<ApiWorkbenchSnapshot>("/api/workbench/mock");
+export const createRun = (input: ApiRunCreateRequest) => post<ApiRun>("/api/runs", input);
+export const fetchRun = (id: string) => request<ApiRun>(`/api/runs/${id}`);
+export const fetchRunEvents = (id: string) => request<ApiEvent[]>(`/api/runs/${id}/events`);
+export const fetchRunGraph = (id: string) => request<ApiGraphNode[]>(`/api/runs/${id}/graph`);
+export const fetchRunActions = (id: string) => request<ApiAction[]>(`/api/runs/${id}/actions`);
+export const fetchCommandResults = (id: string) => request<ApiCommandRunResult[]>(`/api/commands/${id}/result`);
+export const fetchPatches = (id: string) => request<ApiPatch[]>(`/api/patches/${id}`);
+export const fetchArtifacts = (id: string, offset = 0) => request<ApiArtifact[]>(`/api/artifacts/${id}${offset ? "?offset=" + offset : ""}`);
+export const fetchFiles = (id: string, offset = 0) => request<ApiFileNode[]>(`/api/files/${id}${offset ? "?offset=" + offset : ""}`);
+export const fetchFileContent = (id: string, path: string) =>
+  request<ApiFileContent>(`/api/files/${id}/content?${new URLSearchParams({ path })}`);
+export const approveAction = (id: string) => post<ApiAction>(`/api/actions/${id}/approve`);
+export const executeAction = (id: string) => post<ApiActionExecutionResult>(`/api/actions/${id}/execute`);
+export const rejectAction = (id: string) => post<ApiAction>(`/api/actions/${id}/reject`);
+export const editAction = (id: string, command: string) => post<ApiAction>(`/api/actions/${id}/edit`,
+  { edited_command: command, reason: "Edited in the workbench" });
+export const requestRevision = (id: string, revision: ApiRevisionRequest) =>
+  post<ApiRevisionResult>(`/api/runs/${id}/revision`, revision);
 
 export function eventFromApi(event: ApiEvent): AgentEvent {
   return {
@@ -530,31 +357,18 @@ export type ApiProductProposal = {
   risks?: string[];
 };
 
-export async function fetchRunResult(runId: string) {
-  const response = await fetch(`${API_BASE}/api/runs/${runId}/result`, {
-    cache: "no-store",
-  });
-  if (!response.ok) {
-    throw await apiError(response, `Run result API returned ${response.status}`);
-  }
-  return response.json() as Promise<ApiRunResult>;
-}
+export const fetchRunResult = (id: string) => request<ApiRunResult>(`/api/runs/${id}/result`);
+export const executeProductizeProposal = (id: string, index: number, config: ApiProductizeProposalExecuteRequest = {}) =>
+  post<ApiRunResult>(`/api/runs/${id}/productize/proposals/${index}/execute`, config);
 
-export async function executeProductizeProposal(
-  runId: string,
-  proposalIndex: number,
-  request: ApiProductizeProposalExecuteRequest = {},
-) {
-  const response = await fetch(
-    `${API_BASE}/api/runs/${runId}/productize/proposals/${proposalIndex}/execute`,
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(request),
-    },
-  );
-  if (!response.ok) {
-    throw await apiError(response, `Proposal execution failed with ${response.status}`);
-  }
-  return response.json() as Promise<ApiRunResult>;
-}
+export const fetchRecentRuns = () => request<ApiRun[]>("/api/runs");
+
+export type RunSnapshot = {
+  run: ApiRun;
+  graph: ApiGraphNode[];
+  actions: ApiAction[];
+  commands: ApiCommandRunResult[];
+  result: ApiRunResult | null;
+};
+
+export const fetchLiveState = (id: string) => request<RunSnapshot>("/api/runs/" + id + "/state");

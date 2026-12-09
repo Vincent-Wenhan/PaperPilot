@@ -1,7 +1,7 @@
 "use client";
 
 import { ChevronDown, ChevronRight, File, Folder, FolderOpen } from "lucide-react";
-import { useState } from "react";
+import { useMemo, useState } from "react";
 
 export type FileTreeNode = {
   path: string;
@@ -62,7 +62,7 @@ function TreeRow({
   activePath: string;
   onSelect: (path: string) => void;
 }) {
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(() => activePath.startsWith(node.path + "/"));
   const isDir = node.kind === "directory";
   const isActive = node.path === activePath;
   const children = node.children ?? [];
@@ -74,6 +74,9 @@ function TreeRow({
       <button
         type="button"
         className={`file-tree-row ${isActive ? "active" : ""}`}
+        aria-expanded={isDir ? open : undefined}
+        aria-current={isActive ? "true" : undefined}
+        title={node.path}
         style={{ paddingLeft }}
         onClick={() => {
           if (isDir) {
@@ -108,7 +111,7 @@ function TreeRow({
 }
 
 export function FileTree({ files, activePath, onSelect }: FileTreeProps) {
-  const tree = buildTree(files);
+  const tree = useMemo(() => buildTree(files), [files]);
 
   return (
     <div className="file-tree">

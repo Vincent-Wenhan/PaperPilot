@@ -15,7 +15,6 @@ describe("center workspace workflow observability", () => {
       <CenterWorkspace
         mode="reproduce"
         notice=""
-        planState={[]}
         timelineEvents={[]}
         runStatus="running"
         hasRun
@@ -58,8 +57,6 @@ describe("center workspace workflow observability", () => {
           targetUser: "",
         }}
         onTabChange={vi.fn()}
-        onTogglePlanStep={vi.fn()}
-        onApprovePlan={vi.fn()}
         onContinueRun={vi.fn()}
         onOpenRunDrawer={vi.fn()}
         onShowWorkflow={vi.fn()}

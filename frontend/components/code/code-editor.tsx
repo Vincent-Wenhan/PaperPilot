@@ -1,9 +1,5 @@
 "use client";
 
-import Editor, { type Monaco } from "@monaco-editor/react";
-import type { editor } from "monaco-editor";
-import { useEffect, useRef, useState } from "react";
-
 import type { CodeFile } from "@/lib/workbench-types";
 
 const LANGUAGE_MAP: Record<string, string> = {
@@ -43,18 +39,6 @@ export function CodeEditor({
   onExplain,
   onAskPatch,
 }: CodeEditorProps) {
-  const [editorMounted, setEditorMounted] = useState(false);
-  const editorRef = useRef<editor.IStandaloneCodeEditor | null>(null);
-
-  function handleMount(editor: editor.IStandaloneCodeEditor, _monaco: Monaco) {
-    editorRef.current = editor;
-    setEditorMounted(true);
-  }
-
-  useEffect(() => {
-    setEditorMounted(false);
-  }, [file.path]);
-
   return (
     <div className="code-editor">
       <div className="code-editor-meta">
@@ -91,31 +75,9 @@ export function CodeEditor({
           )}
         </div>
       </div>
-      <div className="monaco-container">
-        <Editor
-          height="100%"
-          loading={null}
-          language={detectLanguage(file.path)}
-          value={file.content}
-          theme="vs"
-          onMount={handleMount}
-          options={{
-            readOnly,
-            minimap: { enabled: false },
-            fontSize: 13,
-            lineNumbers: "on",
-            scrollBeyondLastLine: false,
-            wordWrap: "on",
-            automaticLayout: true,
-            tabSize: 4,
-          }}
-        />
-      </div>
-      {!editorMounted && file.content && (
-        <pre className="code-fallback">
-          <code>{file.content}</code>
-        </pre>
-      )}
+      <pre className="source-preview" tabIndex={0} aria-label={file.path}>
+        <code>{file.content}</code>
+      </pre>
     </div>
   );
 }

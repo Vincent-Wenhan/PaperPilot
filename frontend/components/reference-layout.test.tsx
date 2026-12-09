@@ -73,7 +73,7 @@ describe("reference workbench layout", () => {
     expect(screen.queryByRole("button", { name: "Messages" })).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "New Run" })).toBeVisible();
     expect(screen.queryByRole("button", { name: "New run options" })).not.toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Local workspace session" })).toBeVisible();
+    expect(screen.getByLabelText("Run history")).toBeVisible();
   });
 
   it("opens the inspector on Code and keeps the reference tab set", async () => {
@@ -225,7 +225,6 @@ describe("reference workbench layout", () => {
       <CenterWorkspace
         mode="productize"
         notice=""
-        planState={[]}
         timelineEvents={[]}
         runStatus="success"
         hasRun
@@ -254,8 +253,6 @@ describe("reference workbench layout", () => {
           targetUser: "Researcher",
         }}
         onTabChange={vi.fn()}
-        onTogglePlanStep={vi.fn()}
-        onApprovePlan={vi.fn()}
         onContinueRun={vi.fn()}
         onOpenRunDrawer={vi.fn()}
         onShowWorkflow={vi.fn()}
@@ -283,7 +280,6 @@ describe("reference workbench layout", () => {
       <CenterWorkspace
         mode="productize"
         notice="Productize proposals ready."
-        planState={[]}
         timelineEvents={[]}
         runStatus="waiting_review"
         hasRun
@@ -311,8 +307,6 @@ describe("reference workbench layout", () => {
           targetUser: "Researchers",
         }}
         onTabChange={vi.fn()}
-        onTogglePlanStep={vi.fn()}
-        onApprovePlan={vi.fn()}
         onContinueRun={vi.fn()}
         onOpenRunDrawer={vi.fn()}
         onShowWorkflow={vi.fn()}

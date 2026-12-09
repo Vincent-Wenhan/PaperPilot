@@ -1,42 +1,21 @@
 # PaperPilot Workbench
 
-Next.js preview surface for the PaperPilot Research Agent IDE.
+Run these commands from this directory with Node.js 22.12 or later.
 
-## Run
-
-```bash
-npm install
+~~~sh
+npm ci
 npm run dev
-```
+~~~
 
-Open `http://127.0.0.1:3000` after Next.js reports that it is ready.
+Open http://127.0.0.1:3000 with the FastAPI backend listening on port 8000.
+For a production build, run `npm run build` followed by `npm start`.
 
-By default the UI falls back to local mock data when the API is unavailable.
-When FastAPI is running, the workspace reads snapshot, artifact, and file
-content from the backend. To point API-backed components at a different
-backend:
+Set `NEXT_PUBLIC_PAPERPILOT_API_BASE` before building to change the API
+address. Set `PAPERPILOT_UI_ORIGINS` on the backend when using a different
+frontend port. It accepts a comma-separated list of complete origins.
 
-```bash
-NEXT_PUBLIC_PAPERPILOT_API_BASE=http://localhost:8000 npm run dev
-```
-
-## Verify
-
-```bash
-npm test
-npx tsc --noEmit
+~~~sh
 npm run lint
+npm test
 npm run build
-```
-
-## Current Scope
-
-- Reference-aligned navigation, project context, workflow, inspector, and console layout.
-- API-backed workflow graph with a representative offline demo fallback.
-- Co-planning, event stream, floating action approval, and workspace tabs.
-- Code, diff, runner, tool-call, logs, results, and metrics panels.
-- API-backed artifact and file browsing with mock fallback.
-
-The Next.js workbench is the active execution UI. FastAPI provides live runs,
-artifacts, files, event streaming, action approval, syntax checks, and patch
-application through reviewed actions.
+~~~

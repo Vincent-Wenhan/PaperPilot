@@ -106,6 +106,7 @@ def test_build_contract_has_required_scripts(sample_plan: ProductPlan) -> None:
 def test_build_bundle_includes_core_files(sample_plan: ProductPlan) -> None:
     bundle = build_bundle(sample_plan, repo_path="repo")
     paths = {f.path for f in bundle.files}
+    assert "package-lock.json" in paths
     assert "package.json" in paths
     assert "tsconfig.json" in paths
     assert "next.config.mjs" in paths

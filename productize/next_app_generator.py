@@ -56,7 +56,17 @@ def build_contract(plan: ProductPlan) -> AppContract:
 
 def build_files(plan: ProductPlan, repo_path: str | None = None) -> list[GeneratedFile]:
     return [
-        _package_json(),
+        *[
+            GeneratedFile(
+                path=name,
+                content=(Path(__file__).parent / "templates" / "next" / name).read_text(encoding="utf-8"),
+                purpose=purpose,
+            )
+            for name, purpose in (
+                ("package.json", "Dependency manifest and npm scripts."),
+                ("package-lock.json", "Locked versions for reproducible npm installs."),
+            )
+        ],
         GeneratedFile(path="eslint.config.mjs", purpose="Next.js ESLint rules.",
                       content='import next from "eslint-config-next/core-web-vitals";\nexport default [...next];\n'),
         _tsconfig(),
@@ -88,49 +98,6 @@ def build_bundle(plan: ProductPlan, repo_path: str | None = None) -> GeneratedAp
         contract=build_contract(plan),
         files=build_files(plan, repo_path=repo_path),
         integration_notes=list(DEFAULT_INTEGRATION_NOTES),
-    )
-
-
-def _package_json() -> GeneratedFile:
-    return GeneratedFile(
-        path="package.json",
-        content="""{
-  "name": "paperpilot-generated-app",
-  "version": "0.1.0",
-  "private": true,
-  "scripts": {
-    "dev": "next dev",
-    "build": "next build",
-    "start": "next start",
-    "test": "vitest run",
-    "pretest:e2e": "npm run build",
-    "test:e2e": "playwright test",
-    "lint": "eslint app components lib"
-  },
-  "dependencies": {
-    "next": "16.5.1",
-    "react": "19.3.1",
-    "react-dom": "19.3.1"
-  },
-  "devDependencies": {
-    "@playwright/test": "^1.56.0",
-    "@types/node": "22.20.7",
-    "@types/react": "19.3.3",
-    "@types/react-dom": "19.3.0",
-    "autoprefixer": "10.5.0",
-    "postcss": "8.5.23",
-    "tailwindcss": "3.4.19",
-    "typescript": "5.9.3",
-    "vitest": "4.1.12",
-    "eslint": "9.39.5",
-    "eslint-config-next": "16.5.1"
-  },
-  "engines": {
-    "node": ">=22.12.0"
-  }
-}
-""",
-        purpose="Dependency manifest and npm scripts.",
     )
 
 
@@ -742,10 +709,12 @@ prediction, and the UI marks outputs as mock results.
 ## Quick start
 
 ```bash
-npm install
+npm ci
 npm run dev
 # open http://127.0.0.1:3000
 ```
+
+Run `npx playwright install chromium` before the first browser test.
 
 ## Scripts
 

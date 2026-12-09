@@ -91,7 +91,7 @@ jobs:
           generate_nextjs_app(plan, Path(os.environ["RUNNER_TEMP"]) / "paperpilot-prototype")
           PY
           cd "$RUNNER_TEMP/paperpilot-prototype"
-          npm install
+          npm ci
           npm run lint
           npm test
           npx playwright install --with-deps chromium

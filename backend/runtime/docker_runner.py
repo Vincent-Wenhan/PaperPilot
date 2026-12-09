@@ -154,8 +154,6 @@ class DockerRunner:
                     type="json-file", config={"max-size": "1m", "max-file": "1"}
                 ),
                 detach=True,
-                stdout=True,
-                stderr=True,
             )
         except Exception as exc:
             return ContainerResult(

@@ -1,9 +1,4 @@
-"""PDF upload endpoint for the Workbench.
-
-Hardened with chunked streaming, magic-byte validation, MIME validation,
-size limit, and content hash.  Returns a stable ``file_id`` rather than a
-server absolute path.
-"""
+"""Validate and atomically store PDF uploads with a portable reference and content hash."""
 
 from __future__ import annotations
 

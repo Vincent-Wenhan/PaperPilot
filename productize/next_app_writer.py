@@ -1,7 +1,10 @@
 """Write a GeneratedAppBundle to disk with strict path validation."""
+
 from __future__ import annotations
 
 import hashlib
+from tempfile import TemporaryDirectory
+from tools.output_paths import safe_relative_path
 from pathlib import Path, PurePosixPath
 
 from schemas.generated_app import GeneratedAppBundle
@@ -21,6 +24,7 @@ ALLOWED_ROOT_FILES = {
     "package-lock.json",
     "tsconfig.json",
     "next.config.mjs",
+    "eslint.config.mjs",
     "postcss.config.mjs",
     "tailwind.config.ts",
     "README.md",
@@ -32,9 +36,10 @@ ALLOWED_ROOT_FILES = {
 
 
 def validate_generated_path(raw: str) -> PurePosixPath:
-    path = PurePosixPath(raw.replace("\\", "/"))
-    if path.is_absolute() or ".." in path.parts or not path.parts:
-        raise ValueError(f"Unsafe generated path: {raw}")
+    try:
+        path = safe_relative_path(raw)
+    except ValueError as exc:
+        raise ValueError(f"Unsafe generated path: {raw}") from exc
     if len(path.parts) == 1:
         if path.name not in ALLOWED_ROOT_FILES:
             raise ValueError(f"Unexpected root file: {raw}")
@@ -51,29 +56,34 @@ def write_bundle(bundle: GeneratedAppBundle, destination: Path) -> dict:
     if total_bytes > MAX_TOTAL_BYTES:
         raise ValueError("Generated app exceeds size limit")
 
-    destination.mkdir(parents=True, exist_ok=False)
+    if destination.exists():
+        raise FileExistsError(destination)
+    destination.parent.mkdir(parents=True, exist_ok=True)
     manifest: list[dict] = []
     seen: set[str] = set()
 
-    for item in bundle.files:
-        relative = validate_generated_path(item.path)
-        normalized = relative.as_posix()
-        if normalized in seen:
-            raise ValueError(f"Duplicate file: {normalized}")
-        seen.add(normalized)
+    with TemporaryDirectory(dir=destination.parent, prefix=".paperpilot-") as temporary:
+        staged = Path(temporary) / "bundle"
+        staged.mkdir()
+        for item in bundle.files:
+            relative = validate_generated_path(item.path)
+            normalized = relative.as_posix()
+            if normalized.casefold() in seen:
+                raise ValueError(f"Duplicate file: {normalized}")
+            seen.add(normalized.casefold())
 
-        target = destination.joinpath(*relative.parts)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(item.content, encoding="utf-8")
-        manifest.append(
-            {
-                "path": normalized,
-                "sha256": hashlib.sha256(
-                    item.content.encode("utf-8")
-                ).hexdigest(),
-                "purpose": item.purpose,
-            }
-        )
+            target = staged.joinpath(*relative.parts)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(item.content, encoding="utf-8", newline="\n")
+            manifest.append(
+                {
+                    "path": normalized,
+                    "sha256": hashlib.sha256(item.content.encode("utf-8")).hexdigest(),
+                    "purpose": item.purpose,
+                }
+            )
+
+        staged.rename(destination)
 
     return {
         "files": manifest,

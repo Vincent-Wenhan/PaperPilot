@@ -142,7 +142,12 @@ def route_after_sandbox_verify(state: dict[str, Any]) -> str:
 def route_after_verification(state: dict[str, Any]) -> str:
     """Route generated projects through verify -> repair -> verify."""
     report = state.get("verification_report") or state.get("sandbox_verification") or {}
-    if report.get("ok") is True or report.get("passed") is True:
+    issues = report.get("issues") or []
+    only_runtime_pending = bool(issues) and all(
+        isinstance(issue, dict) and issue.get("code") == "execution_deferred"
+        for issue in issues
+    )
+    if only_runtime_pending or report.get("ok") is True or report.get("passed") is True:
         if int(state.get("code_revision_count") or 0) > 0:
             return "second_review"
         return "code_review"

@@ -1,25 +1,14 @@
-"""Server-Sent Events stream for a single run.
+"""SSE replay and live updates from the workbench event log."""
 
-The endpoint serves the durable event log as an SSE stream.  Clients pass
-``after=<sequence>`` (or the standard ``Last-Event-ID`` header) and the
-stream replays missed events from the repository, then streams live
-events as they are published.
-
-SSE was chosen over WebSocket because the workbench only needs
-server-to-client streaming; approvals and run creation continue to use
-plain HTTP.  SSE also has native support for ``Last-Event-ID`` reconnection.
-"""
-
-from __future__ import annotations
-
-import asyncio
 import json
-from typing import AsyncIterator
+from contextlib import aclosing
 
-from fastapi import APIRouter, Header, Request
+from fastapi import APIRouter, Header, Query
 from fastapi.responses import StreamingResponse
 
-from backend.services.event_service import get_event_publisher
+from backend.errors import NotFoundError
+from backend.services.event_service import event_service
+from backend.services.run_service import run_service
 
 router = APIRouter(prefix="/api/runs", tags=["events"])
 
@@ -27,79 +16,25 @@ router = APIRouter(prefix="/api/runs", tags=["events"])
 @router.get("/{run_id}/events/stream")
 async def stream_run_events(
     run_id: str,
-    request: Request,
-    after: int = 0,
-    last_event_id: str | None = Header(default=None, alias="Last-Event-ID"),
+    after: int = Query(0, ge=0),
+    last_event_id: int = Header(0, alias="Last-Event-ID", ge=0),
 ) -> StreamingResponse:
-    """Stream events for ``run_id`` as SSE.
+    if run_service.get_run(run_id) is None:
+        raise NotFoundError("Run not found")
 
-    The stream is bounded by the client connection.  Reconnects pick up
-    where the client left off via ``Last-Event-ID`` (or ``after``).
-    """
-
-    start_sequence = max(after, int(last_event_id or 0))
-    publisher = get_event_publisher()
-
-    async def iterator() -> AsyncIterator[bytes]:
-        cursor = start_sequence
-
-        # 1. Replay backlog from the repository.
-        backlog = publisher.repository.list_after(
-            run_id=run_id,
-            after=cursor,
-            limit=500,
-        )
-        for event in backlog:
-            cursor = event.sequence
-            yield _encode_sse(event)
-
-        # 2. Subscribe to live events.
-        subscription = publisher.subscribe(run_id=run_id, after=cursor)
-        try:
-            while not await request.is_disconnected():
-                try:
-                    event = await asyncio.wait_for(
-                        subscription.queue.get(),
-                        timeout=15.0,
-                    )
-                except asyncio.TimeoutError:
+    async def iterator():
+        async with aclosing(
+            event_service.stream(run_id, max(after, last_event_id))
+        ) as stream:
+            async for sequence, event in stream:
+                if event is None:
                     yield b": keep-alive\n\n"
-                    continue
-
-                if event.sequence <= cursor:
-                    continue
-                cursor = event.sequence
-                yield _encode_sse(event)
-        finally:
-            publisher.unsubscribe(subscription)
+                else:
+                    data = dict(event.model_dump(), sequence=sequence)
+                    yield f"id: {sequence}\nevent: {event.event_type}\ndata: {json.dumps(data)}\n\n"
 
     return StreamingResponse(
         iterator(),
         media_type="text/event-stream",
-        headers={
-            "Cache-Control": "no-cache, no-transform",
-            "Connection": "keep-alive",
-            "X-Accel-Buffering": "no",
-        },
+        headers={"Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no"},
     )
-
-
-def _encode_sse(event) -> bytes:
-    data = {
-        "event_id": event.event_id,
-        "run_id": event.run_id,
-        "sequence": event.sequence,
-        "event_type": event.event_type,
-        "node": event.node,
-        "agent": event.agent,
-        "status": event.status,
-        "message": event.message,
-        "payload": event.payload,
-        "created_at": event.created_at,
-    }
-    payload = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
-    return (
-        f"id: {event.sequence}\n"
-        f"event: {event.event_type}\n"
-        f"data: {payload}\n\n"
-    ).encode("utf-8")

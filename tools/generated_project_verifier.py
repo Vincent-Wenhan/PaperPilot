@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import shlex
 import subprocess
+import sys
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -55,7 +56,7 @@ class GeneratedProjectVerifier:
         self.contract = contract
         self.timeout = timeout
 
-    def verify(self) -> VerificationReport:
+    def verify(self, *, execute: bool = True) -> VerificationReport:
         issues: list[VerificationIssue] = []
 
         project_dir_ok = self._check_project_dir(issues)
@@ -71,6 +72,11 @@ class GeneratedProjectVerifier:
 
         files_ok = self._check_required_files(issues)
         syntax_ok = self._check_python_syntax(issues)
+        if not execute:
+            self._check_forbidden_claims(issues)
+            issues.append(VerificationIssue(code="execution_deferred",
+                          message="Runtime checks await review of the generated code.", severity="info"))
+            return VerificationReport(False, syntax_ok, False, False, False, issues)
         tests_collect_ok = self._pytest_collect(issues)
         smoke_ok, stdout, stderr = self._run_smoke(issues)
         schema_ok = self._check_output_schema(issues)
@@ -157,7 +163,7 @@ class GeneratedProjectVerifier:
             return False
 
         result = subprocess.run(
-            ["python", "-m", "pytest", "--collect-only", "-q"],
+            [sys.executable, "-m", "pytest", "--collect-only", "-q"],
             cwd=self.project_dir,
             capture_output=True,
             text=True,

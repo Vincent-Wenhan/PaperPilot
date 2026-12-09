@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field
 RunMode = Literal["reproduce", "productize"]
 WorkflowStatus = Literal[
     "pending",
+    "cancelled",
     "running",
     "success",
     "waiting_review",
@@ -196,7 +197,7 @@ class FileContent(BaseModel):
 
 class PatchProposeRequest(BaseModel):
     path: str
-    new_content: str
+    new_content: str = Field(max_length=600_000)
     reason: str = ""
 
 
@@ -250,7 +251,7 @@ class CommandRunRequest(BaseModel):
     command: str
     cwd: str = "."
     mode: Literal["safe", "review", "sandbox"] = "safe"
-    timeout: int = 120
+    timeout: int = Field(120, ge=1, le=300)
 
 
 class CommandRunResult(BaseModel):

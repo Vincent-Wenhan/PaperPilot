@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import aclosing, suppress
+import os
 
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
@@ -26,7 +28,8 @@ from backend.routers import (
     runs,
     uploads,
 )
-from backend.schemas import WorkbenchEvent
+from starlette.middleware.trustedhost import TrustedHostMiddleware
+from backend.services.run_service import run_service
 from backend.services.event_service import event_service
 
 app = FastAPI(
@@ -35,15 +38,40 @@ app = FastAPI(
     description="API facade for the Research Agent IDE workbench.",
 )
 
+origins = {
+    value.strip()
+    for value in os.getenv(
+        "PAPERPILOT_UI_ORIGINS", "http://localhost:3000,http://127.0.0.1:3000"
+    ).split(",")
+    if value.strip()
+}
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "http://localhost:3000",
-        "http://127.0.0.1:3000",
-    ],
-    allow_credentials=True,
-    allow_methods=["*"],
+    allow_origins=sorted(origins),
+    allow_methods=["GET", "POST"],
     allow_headers=["*"],
+)
+
+
+@app.middleware("http")
+async def check_browser_origin(request: Request, call_next):
+    origin = request.headers.get("origin")
+    if origin and origin not in origins:
+        return JSONResponse(
+            {
+                "error": {
+                    "code": "permission_denied",
+                    "message": "Untrusted browser origin.",
+                }
+            },
+            403,
+        )
+    return await call_next(request)
+
+
+app.add_middleware(
+    TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1", "[::1]"]
 )
 
 app.add_exception_handler(WorkbenchError, workbench_error_handler)
@@ -69,27 +97,35 @@ def health() -> dict[str, str]:
 
 @app.websocket("/ws/runs/{run_id}")
 async def run_event_stream(websocket: WebSocket, run_id: str) -> None:
-    await websocket.accept()
-    loop = asyncio.get_running_loop()
-    queue: asyncio.Queue[WorkbenchEvent] = asyncio.Queue()
-    seen_event_ids: set[str] = set()
-
-    def on_event(event: WorkbenchEvent) -> None:
-        loop.call_soon_threadsafe(queue.put_nowait, event)
-
-    event_service.subscribe(run_id, on_event)
-    try:
-        for event in event_service.list_events(run_id):
-            seen_event_ids.add(event.event_id)
-            await websocket.send_json(event.model_dump(mode="json"))
-
-        while True:
-            event = await queue.get()
-            if event.event_id in seen_event_ids:
-                continue
-            seen_event_ids.add(event.event_id)
-            await websocket.send_json(event.model_dump(mode="json"))
-    except WebSocketDisconnect:
+    origin = websocket.headers.get("origin")
+    if (origin and origin not in origins) or run_service.get_run(run_id) is None:
+        await websocket.close(code=1008)
         return
+    cursor = websocket.query_params.get("after", "0")
+    if not cursor.isascii() or not cursor.isdecimal() or len(cursor) > 16:
+        await websocket.close(code=1008)
+        return
+    await websocket.accept()
+
+    async def send_events():
+        async with aclosing(event_service.stream(run_id, int(cursor))) as stream:
+            async for sequence, event in stream:
+                if event is not None:
+                    await websocket.send_json(
+                        dict(event.model_dump(mode="json"), sequence=sequence)
+                    )
+
+    async def wait_for_close():
+        while (await websocket.receive())["type"] != "websocket.disconnect":
+            pass
+
+    tasks = [asyncio.create_task(send_events()), asyncio.create_task(wait_for_close())]
+    try:
+        done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        for task in done:
+            with suppress(WebSocketDisconnect):
+                task.result()
     finally:
-        event_service.unsubscribe(run_id, on_event)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)

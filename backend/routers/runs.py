@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 from typing import Any
+from tools.github_tool import is_valid_github_url
+from backend.services.model_settings import defaults
+
+from config import PROJECT_ROOT
 
 from fastapi import APIRouter, HTTPException, Query
 
@@ -35,10 +39,44 @@ def get_mock_workbench() -> WorkbenchSnapshot:
 
 @router.post("/runs", response_model=RunRecord)
 def create_run(request: RunCreateRequest) -> RunRecord:
+    saved = defaults()
+    if not request.base_url:
+        request.base_url = saved["base_url"]
+    if "model" not in request.model_fields_set:
+        request.model = saved["model"]
+    if not request.implementation_model:
+        request.implementation_model = saved["implementation_model"]
+    uploads = PROJECT_ROOT / "uploads"
+
+    def upload_reference(value: str) -> str:
+        path = (PROJECT_ROOT / value).resolve()
+        if path.parent != uploads or path.suffix.lower() != ".pdf":
+            raise InvalidArgumentError("Select a PDF from the workbench upload.")
+        if request.run_pipeline and not path.is_file():
+            raise InvalidArgumentError("Uploaded PDF unavailable. Upload it again.")
+        return path.relative_to(PROJECT_ROOT).as_posix()
+
+    if request.pdf_path:
+        request.pdf_path = upload_reference(request.pdf_path)
+    request.pdf_paths = [upload_reference(value) for value in request.pdf_paths]
+    if request.run_pipeline and not (
+        request.pdf_path or (request.mode == "productize" and request.pdf_paths)
+    ):
+        raise InvalidArgumentError("Upload a PDF before starting a run.")
+    if request.github_url:
+        if not request.github_url.strip().startswith(
+            "https://"
+        ) or not is_valid_github_url(request.github_url):
+            raise InvalidArgumentError("Enter a public GitHub repository URL.")
     return run_service.create_run(
         request,
         start_pipeline=request.run_pipeline,
     )
+
+
+@router.get("/runs", response_model=list[RunRecord])
+def recent_runs(limit: int = Query(30, ge=1, le=100)) -> list[RunRecord]:
+    return run_service.recent_runs(limit)
 
 
 @router.get("/runs/{run_id}", response_model=RunRecord)
@@ -112,6 +150,14 @@ def execute_productize_proposal(
         raise HTTPException(status_code=status_code, detail=detail) from exc
 
 
+@router.get("/runs/{run_id}/state")
+def live_state(run_id: str) -> dict[str, Any]:
+    state = run_service.live_state(run_id)
+    if state is None:
+        raise NotFoundError("Run not found")
+    return state
+
+
 @router.get("/runs/{run_id}/graph")
 def get_run_graph(run_id: str) -> list[dict[str, Any]]:
     run = run_service.get_run(run_id)
@@ -149,7 +195,9 @@ def retry_run(run_id: str, request: RetryRunRequest | None = None) -> RunRecord:
 def resume_run(run_id: str, request: ResumeRunRequest | None = None) -> RunRecord:
     body = request or ResumeRunRequest()
     try:
-        result = run_service.resume_run(run_id, approved=body.approved, feedback=body.feedback)
+        result = run_service.resume_run(
+            run_id, approved=body.approved, feedback=body.feedback
+        )
     except ValueError as exc:
         raise InvalidArgumentError(str(exc)) from exc
     if result is None:

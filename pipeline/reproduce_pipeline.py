@@ -363,6 +363,7 @@ def run_reproduce_pipeline(
     hitl_action: str | None = None,
     hitl_stage: str | None = None,
     hitl_correction: str = "",
+    trusted_execution: bool = False,
 ) -> PipelineResult:
     """Run the backward-compatible Reproduce API through LangGraph."""
     result = _initial_result()
@@ -712,7 +713,9 @@ def run_reproduce_pipeline(
                 result["repo_source"] = "Generated reproduction"
         except Exception as exc:
             _record_error(result, "Generated Code Writer", exc)
-        # Actually run the smoke test so the reviewer and reviser see real output.
+        if not trusted_execution:
+            return result["implementation_bundle"]
+        # Trusted, direct Python callers can explicitly opt into host-side testing.
         smoke_cmd = implementation.smoke_test_command or "python main.py --smoke-test"
         smoke_result = _run_smoke_test(result.get("generated_repo_path", ""), smoke_cmd)
         result["smoke_test_result"] = smoke_result
@@ -830,12 +833,12 @@ def run_reproduce_pipeline(
                 if path.startswith("tests/") and path.endswith(".py")
             )
             contract["required_tests"] = sorted(required_tests)
-        report = GeneratedProjectVerifier(repo_path, contract).verify().to_dict()
+        report = GeneratedProjectVerifier(repo_path, contract).verify(execute=trusted_execution).to_dict()
         report["passed"] = bool(report.get("ok"))
         result["verification_report"] = report
         result["sandbox_verification"] = report
         progress(
-            "Generated project verification: "
+            "Runtime checks await approval." if not trusted_execution else "Generated project verification: "
             + (
                 "passed"
                 if report.get("ok")

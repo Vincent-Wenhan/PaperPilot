@@ -19,7 +19,7 @@ from backend.errors import WorkbenchError
 from backend.main import app
 
 
-client = TestClient(app)
+client = TestClient(app, base_url="http://localhost")
 
 
 def test_health_endpoint() -> None:
@@ -33,7 +33,7 @@ def test_cancel_run_returns_cancelled_status() -> None:
         "mode": "reproduce",
         "project_id": "test-cancel",
         "task": "test cancel",
-        "pdf_path": "test.pdf",
+        "pdf_path": "uploads/test.pdf",
         "run_pipeline": False,
     }
     create_response = client.post("/api/runs", json=run_payload)
@@ -65,7 +65,7 @@ def test_resume_run_transitions_to_running() -> None:
         "mode": "reproduce",
         "project_id": "test-resume",
         "task": "test resume",
-        "pdf_path": "test.pdf",
+        "pdf_path": "uploads/test.pdf",
         "run_pipeline": False,
     }
     create_response = client.post("/api/runs", json=run_payload)
@@ -84,7 +84,7 @@ def test_retry_failed_run_restarts_pipeline() -> None:
         "mode": "reproduce",
         "project_id": "test-retry",
         "task": "test retry",
-        "pdf_path": "test.pdf",
+        "pdf_path": "uploads/test.pdf",
         "run_pipeline": False,
     }
     create_response = client.post("/api/runs", json=run_payload)

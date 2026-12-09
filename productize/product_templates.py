@@ -545,13 +545,13 @@ function render() {{
 
   setup.addEventListener("submit", async (event) => {{
     event.preventDefault();
-    result.innerHTML = `<h2>Result</h2><p class="muted">${{PRODUCT_CONFIG.states.loading}}</p>`;
+    result.replaceChildren(el("h2", "", "Result"), el("p", "muted", PRODUCT_CONFIG.states.loading));
     try {{
       const inputValues = await collectInputs(setup);
       const output = await MODEL_ADAPTER.predict(inputValues, PRODUCT_CONFIG);
       renderResult({{ ...output, configured_inputs: inputValues, ui_spec_markers: UI_SPEC_MARKERS }});
     }} catch (error) {{
-      result.innerHTML = `<h2>Result</h2><p class="error">${{PRODUCT_CONFIG.states.error}}</p>`;
+      result.replaceChildren(el("h2", "", "Result"), el("p", "error", PRODUCT_CONFIG.states.error));
       result.appendChild(el("pre", "json-block", String(error)));
     }}
   }});

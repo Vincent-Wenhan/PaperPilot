@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import os
 import re
 import subprocess
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from urllib.parse import unquote, urlparse
 
 
@@ -12,7 +14,12 @@ _REPO_PART_PATTERN = re.compile(r"^[A-Za-z0-9._-]+$")
 
 
 def _parse_github_repo(url: str) -> tuple[str, str] | None:
-    parsed = urlparse(url.strip())
+    try:
+        parsed = urlparse(url.strip())
+        if parsed.port not in {None, 443 if parsed.scheme == "https" else 80}:
+            return None
+    except ValueError:
+        return None
     if parsed.scheme not in {"http", "https"}:
         return None
     if parsed.hostname not in {"github.com", "www.github.com"}:
@@ -26,7 +33,7 @@ def _parse_github_repo(url: str) -> tuple[str, str] | None:
     owner, repo = parts
     if repo.endswith(".git"):
         repo = repo[:-4]
-    if not owner or not repo:
+    if owner in {"", ".", ".."} or repo in {"", ".", ".."}:
         return None
     if not _REPO_PART_PATTERN.fullmatch(owner):
         return None
@@ -56,27 +63,52 @@ def clone_github_repo(
     workspace.mkdir(parents=True, exist_ok=True)
     repo_path = workspace / f"{owner}__{repo}"
 
-    if repo_path.exists():
-        if (repo_path / ".git").is_dir():
-            return repo_path
-        raise FileExistsError(f"Target directory exists but is not a Git repository: {repo_path}")
+    def cached_checkout() -> bool:
+        if repo_path.is_symlink() or repo_path.is_junction():
+            raise ValueError("The repository cache must be a local directory.")
+        if not repo_path.exists():
+            return False
+        if not (repo_path / ".git").is_dir():
+            raise FileExistsError(f"Repository cache is incomplete: {repo_path}")
+        return True
 
-    try:
-        result = subprocess.run(
-            ["git", "clone", "--depth", "1", github_url, str(repo_path)],
-            capture_output=True,
-            text=True,
-            timeout=180,
-            check=False,
-        )
-    except subprocess.TimeoutExpired as exc:
-        raise RuntimeError("GitHub clone timed out. This may be a network issue.") from exc
-    except OSError as exc:
-        raise RuntimeError(f"Unable to start git clone: {exc}") from exc
+    if cached_checkout():
+        return repo_path
 
-    if result.returncode != 0:
-        detail = (result.stderr or result.stdout).strip()
-        raise RuntimeError(
-            f"GitHub clone failed. This may be a network, permission, or repository address issue: {detail}"
-        )
+    with TemporaryDirectory(dir=workspace, prefix=".paperpilot-clone-") as temporary:
+        checkout = Path(temporary) / "checkout"
+        try:
+            result = subprocess.run(
+                [
+                    "git",
+                    "clone",
+                    "--depth",
+                    "1",
+                    "--",
+                    f"https://github.com/{owner}/{repo}.git",
+                    str(checkout),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=180,
+                check=False,
+                env={
+                    **os.environ,
+                    "GIT_TERMINAL_PROMPT": "0",
+                    "GCM_INTERACTIVE": "Never",
+                },
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError("GitHub clone timed out.") from exc
+        except OSError as exc:
+            raise RuntimeError(f"Unable to start git clone: {exc}") from exc
+        if result.returncode:
+            detail = (result.stderr or result.stdout).strip()
+            raise RuntimeError(f"GitHub clone failed: {detail}")
+        try:
+            checkout.rename(repo_path)
+        except OSError:
+            # A concurrent caller may already have published its complete clone.
+            if not cached_checkout():
+                raise
     return repo_path

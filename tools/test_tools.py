@@ -33,6 +33,8 @@ def compileall_check(
     resolved = resolve_allowed_path(path, allowed_roots)
     failures: list[dict[str, str]] = []
     for source_path in sorted(resolved.rglob("*.py")):
+        if source_path.is_symlink() or not source_path.resolve().is_relative_to(resolved):
+            continue
         try:
             source = source_path.read_text(encoding="utf-8")
             compile(source, str(source_path), "exec")

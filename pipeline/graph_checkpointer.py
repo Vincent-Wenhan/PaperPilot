@@ -7,7 +7,9 @@ cannot be initialised (e.g. on a read-only filesystem).
 
 from __future__ import annotations
 
-from pathlib import Path
+import atexit
+import logging
+import sqlite3
 from threading import RLock
 
 from config import WORKSPACE_DIR
@@ -39,8 +41,15 @@ def _build_checkpointer() -> object:
         from langgraph.checkpoint.sqlite import SqliteSaver
 
         _CHECKPOINT_PATH.parent.mkdir(parents=True, exist_ok=True)
-        saver = SqliteSaver.from_conn_string(str(_CHECKPOINT_PATH))
-        saver.setup()
+        connection = sqlite3.connect(_CHECKPOINT_PATH, check_same_thread=False)
+        try:
+            saver = SqliteSaver(connection)
+            saver.setup()
+        except Exception:
+            connection.close()
+            raise
+        atexit.register(connection.close)
         return saver
-    except Exception:
+    except (ImportError, OSError, sqlite3.Error):
+        logging.getLogger(__name__).warning("SQLite checkpoint storage unavailable. Using process memory.", exc_info=True)
         return InMemorySaver()

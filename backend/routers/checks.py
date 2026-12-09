@@ -6,16 +6,17 @@ from fastapi import APIRouter
 
 from backend.errors import InvalidArgumentError
 from backend.schemas import SyntaxCheckRequest, SyntaxCheckResult
-from backend.services.check_service import check_service
+from backend.services.check_service import CheckService
+from backend.services.file_service import file_service
 
 router = APIRouter(prefix="/api/checks", tags=["checks"])
 
 
 @router.post("/{run_id}/syntax", response_model=SyntaxCheckResult)
 def syntax_check(run_id: str, request: SyntaxCheckRequest) -> SyntaxCheckResult:
-    del run_id
+    checks = CheckService(check_roots=file_service.roots_for_run(run_id))
     try:
-        return check_service.syntax_check(request)
+        return checks.syntax_check(request)
     except (FileNotFoundError, PermissionError, ValueError) as exc:
         raise InvalidArgumentError(str(exc)) from exc
 

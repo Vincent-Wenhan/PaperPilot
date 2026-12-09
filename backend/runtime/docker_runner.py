@@ -6,18 +6,15 @@ strings), runs as a non-root user, drops all capabilities, mounts the
 workspace read-only with a writable tmpfs, and enforces CPU / memory /
 PID limits.
 
-If the ``docker`` Python package or Docker daemon is unavailable, callers
-can fall back to the existing ``tools/command_runner.py`` allowlist runner
-for trusted, low-risk commands.
+The workbench reports a blocked execution when Docker is unavailable.
 """
 
 from __future__ import annotations
 
 import asyncio
-import socket
+import os
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
 
 
 @dataclass(slots=True)
@@ -51,7 +48,7 @@ class DockerRunner:
         )
     """
 
-    def __init__(self, default_image: str = "python:3.12-alpine") -> None:
+    def __init__(self, default_image: str | None = None) -> None:
         try:
             import docker  # type: ignore
 
@@ -60,7 +57,11 @@ class DockerRunner:
         except Exception:
             self._client = None
             self._available = False
-        self._default_image = default_image
+        self._default_image = (
+            default_image
+            or os.getenv("PAPERPILOT_RUNNER_IMAGE")
+            or "python:3.12-alpine"
+        )
 
     @property
     def available(self) -> bool:
@@ -110,9 +111,18 @@ class DockerRunner:
     ) -> ContainerResult:
         import docker  # type: ignore
 
+        uid = os.getuid() or 1000 if hasattr(os, "getuid") else 1000
+        gid = os.getgid() or 1000 if hasattr(os, "getgid") else 1000
         try:
             container = self._client.containers.create(
                 image=image,
+                # The reviewed program writes to a disposable copy on tmpfs.
+                entrypoint=[
+                    "/bin/sh",
+                    "-ec",
+                    'cp -R /workspace/. /tmp/job/ && cd /tmp/job && exec "$@"',
+                    "runner",
+                ],
                 command=list(command),
                 working_dir="/workspace",
                 environment={
@@ -124,7 +134,7 @@ class DockerRunner:
                 volumes={
                     str(workspace): {
                         "bind": "/workspace",
-                        "mode": "rw",
+                        "mode": "ro",
                     }
                 },
                 network_mode=network_mode,
@@ -134,11 +144,15 @@ class DockerRunner:
                 read_only=True,
                 tmpfs={
                     "/tmp": "rw,noexec,nosuid,size=512m",
-                    "/tmp/home": "rw,noexec,nosuid,size=64m",
+                    "/tmp/job": f"rw,nosuid,nodev,size=256m,uid={uid},gid={gid}",
+                    "/tmp/home": f"rw,noexec,nosuid,size=64m,uid={uid},gid={gid}",
                 },
                 cap_drop=["ALL"],
                 security_opt=["no-new-privileges:true"],
-                user="1000:1000",
+                user=f"{uid}:{gid}",
+                log_config=docker.types.LogConfig(
+                    type="json-file", config={"max-size": "1m", "max-file": "1"}
+                ),
                 detach=True,
                 stdout=True,
                 stderr=True,
@@ -148,7 +162,7 @@ class DockerRunner:
                 exit_code=None,
                 stdout="",
                 stderr=f"Failed to create container: {exc}",
-                timed_out=True,
+                timed_out=False,
             )
 
         try:

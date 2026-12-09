@@ -2,42 +2,21 @@
 
 from __future__ import annotations
 
-import shutil
-import time
+from tempfile import TemporaryDirectory
+from threading import Lock
 import json
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any
 
 from config import PROJECT_ROOT
+from tools.output_paths import safe_relative_path
 from productize.product_templates import build_static_bundle_sources
 
 MAX_PRODUCT_FILES = 64
 
 
-def _backup_existing_directory(output_dir: Path) -> Path | None:
-    if not output_dir.exists():
-        return None
-    timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-    backup_dir = output_dir.with_name(f"{output_dir.name}_backup_{timestamp}")
-    try:
-        shutil.move(str(output_dir), str(backup_dir))
-    except OSError:
-        shutil.copytree(str(output_dir), str(backup_dir))
-        _remove_directory(output_dir)
-    return backup_dir
-
-
-def _remove_directory(path: Path, retries: int = 3, delay: float = 0.3) -> None:
-    """Remove a directory tree with retries for transient file locks (e.g. Windows)."""
-    for attempt in range(retries):
-        try:
-            shutil.rmtree(str(path))
-            return
-        except OSError:
-            if attempt == retries - 1:
-                raise
-            time.sleep(delay * (attempt + 1))
+_publish_lock = Lock()
 
 
 def _build_readme(
@@ -113,15 +92,9 @@ or executes repository scripts automatically.
 
 
 def _safe_bundle_path(raw_path: str) -> PurePosixPath:
-    normalized = raw_path.strip().replace("\\", "/")
-    relative = PurePosixPath(normalized)
-    if not normalized or relative.is_absolute() or ".." in relative.parts:
+    relative = safe_relative_path(raw_path)
+    if relative.parts[0].lower() == "__pycache__":
         raise ValueError(f"Unsafe product file path: {raw_path}")
-    if relative.parts[0] in {".git", "__pycache__"}:
-        raise ValueError(f"Unsafe product file path: {raw_path}")
-    for part in relative.parts:
-        if part in {"", ".", ".."} or part.endswith((" ", ".")):
-            raise ValueError(f"Unsafe product file path: {raw_path}")
     return relative
 
 
@@ -214,11 +187,9 @@ def scaffold_product(
     root = Path(output_dir).expanduser()
     if not root.is_absolute():
         root = PROJECT_ROOT / root
+    if root.is_symlink() or root.is_junction():
+        raise ValueError("Output directory cannot be a link.")
     root = root.resolve()
-    backup_dir = _backup_existing_directory(root)
-    root.mkdir(parents=True)
-    (root / "outputs").mkdir()
-
     contents = build_static_bundle_sources(
         template_type,
         product_spec=product_spec,
@@ -247,17 +218,31 @@ def scaffold_product(
         prototype_plan=prototype_plan,
     )
     contents["manifest.json"] = json.dumps(manifest, ensure_ascii=False, indent=2)
-    for filename, content in contents.items():
-        relative = _safe_bundle_path(filename)
-        target = root.joinpath(*relative.parts)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(content.rstrip() + "\n", encoding="utf-8")
+    root.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=root.parent, prefix=".paperpilot-") as temporary:
+        staged = Path(temporary) / "product"
+        staged.mkdir()
+        for filename, content in contents.items():
+            relative = _safe_bundle_path(filename)
+            target = staged.joinpath(*relative.parts)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with target.open("x", encoding="utf-8", newline="\n") as output:
+                output.write(content.rstrip() + "\n")
 
-    files = sorted(
-        str(path.relative_to(root))
-        for path in root.rglob("*")
-        if path.is_file()
-    )
+        backup_dir = None
+        with _publish_lock:
+            if root.exists():
+                stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+                backup_dir = root.with_name(f"{root.name}_backup_{stamp}")
+                root.rename(backup_dir)
+            try:
+                staged.rename(root)
+            except OSError:
+                if backup_dir:
+                    backup_dir.rename(root)
+                raise
+
+    files = sorted(str(Path(name)) for name in contents)
     return {
         "output_dir": str(root),
         "files": files,

@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from config import MAIN_GOAL_DEBUG
+from pipeline.hitl_context import PipelineHITL
 from pipeline.reproduce_pipeline import run_reproduce_pipeline
 from tools.llm_client import LLMClient
 
@@ -34,6 +35,7 @@ def run_paperpilot(
     hitl_action: str | None = None,
     hitl_stage: str | None = None,
     hitl_correction: str = "",
+    trusted_execution: bool = False,
 ) -> dict[str, Any]:
     """Run the PaperPilot analysis pipeline.
 
@@ -92,4 +94,5 @@ def run_paperpilot(
         hitl_action=hitl_action,
         hitl_stage=hitl_stage,
         hitl_correction=hitl_correction,
+        trusted_execution=trusted_execution,
     )

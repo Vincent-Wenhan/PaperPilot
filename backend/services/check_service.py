@@ -21,8 +21,7 @@ class CheckService:
         self.check_roots = [
             Path(root).resolve()
             for root in (
-                check_roots
-                or [
+                check_roots if check_roots is not None else [
                     WORKSPACE_DIR,
                     OUTPUTS_DIR,
                     PROJECT_ROOT / "generated_product",

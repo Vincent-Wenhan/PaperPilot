@@ -31,6 +31,12 @@ from tools.llm_client import LLMClient
 
 
 class FakeWebSocket:
+    headers = {}
+    query_params = {}
+
+    async def receive(self):
+        await asyncio.Future()
+
     def __init__(self) -> None:
         self.sent: list[dict[str, object]] = []
 
@@ -873,7 +879,15 @@ class WorkbenchBackendServiceTests(unittest.TestCase):
         self.assertIsNotNone(action)
         service._actions[run.run_id] = [action]
 
-        executed = service.execute_action(action.action_id)
+        from unittest.mock import AsyncMock
+        from backend.runtime.docker_runner import ContainerResult
+
+        with patch("backend.services.command_service.docker_runner") as runner, patch(
+            "backend.services.command_service.file_service.roots_for_run", return_value=[Path.cwd()]
+        ):
+            runner.available = True
+            runner.run = AsyncMock(return_value=ContainerResult(2, "", "Script failed"))
+            executed = service.execute_action(action.action_id)
         self.assertIsNotNone(executed)
         self.assertEqual(executed.execution_status, "failed")
         self.assertIsNotNone(executed.command_result)
@@ -888,20 +902,20 @@ class WorkbenchBackendServiceTests(unittest.TestCase):
             target = workspace / "main.py"
             target.write_text("print('old')\n", encoding="utf-8")
 
+            service = InMemoryRunService()
+            run = service.create_run(
+                RunCreateRequest(mode="reproduce", pdf_path=__file__)
+            )
+
             patches = PatchService(project_root=root, patch_roots=[workspace])
             proposal = patches.propose_patch(
-                "run_patch",
+                run.run_id,
                 PatchProposeRequest(
                     path="workspace/main.py",
                     new_content="print('new')\n",
                     reason="test patch",
                 ),
             )
-            service = InMemoryRunService()
-            run = service.create_run(
-                RunCreateRequest(mode="reproduce", pdf_path=__file__)
-            )
-
             with patch("backend.services.run_service.patch_service", patches):
                 actions = service._patch_actions_from_result(
                     run.run_id,
@@ -1007,9 +1021,10 @@ class WorkbenchBackendServiceTests(unittest.TestCase):
         from backend.services.event_service import event_service
 
         async def scenario() -> None:
-            run_id = "run_ws_live_test"
+            from uuid import uuid4
+            run_id = f"run_ws_{uuid4().hex}"
             websocket = FakeWebSocket()
-            with patch("backend.main.event_service.list_events", return_value=[]):
+            with patch("backend.main.run_service.get_run", return_value=True):
                 task = asyncio.create_task(run_event_stream(websocket, run_id))
                 for _ in range(50):
                     if event_service._subscribers.get(run_id):

@@ -1,26 +1,11 @@
-"""Artifact discovery and read helpers for workbench API endpoints."""
+"""Discover and read generated documents through the workbench file policy."""
 
-from __future__ import annotations
-
+from itertools import islice
 from pathlib import Path
 
 from backend.schemas import ArtifactContent, ArtifactSummary
-from config import OUTPUTS_DIR, PROJECT_ROOT, WORKSPACE_DIR
-from tools.file_tools import read_file, resolve_allowed_path
-
-
-ARTIFACT_SUFFIXES = {
-    ".md",
-    ".txt",
-    ".json",
-    ".py",
-    ".sh",
-    ".yaml",
-    ".yml",
-    ".html",
-    ".js",
-    ".css",
-}
+from backend.services.file_service import FileService, file_service, visible_files
+from config import PROJECT_ROOT
 
 
 class ArtifactService:
@@ -29,80 +14,56 @@ class ArtifactService:
         *,
         project_root: Path = PROJECT_ROOT,
         artifact_roots: list[Path] | None = None,
-    ) -> None:
-        self.project_root = Path(project_root).resolve()
-        self.artifact_roots = [
-            Path(root).resolve()
-            for root in (
-                artifact_roots
-                or [
-                    OUTPUTS_DIR,
-                    WORKSPACE_DIR / "runs",
-                    PROJECT_ROOT / "examples" / "sample_outputs",
-                    PROJECT_ROOT / "generated_product",
-                ]
-            )
-        ]
+    ):
+        self.files = (
+            FileService(project_root=project_root)
+            if artifact_roots is not None
+            else file_service
+        )
+        self.artifact_roots = artifact_roots
+
+    def _roots(self, run_id: str) -> list[Path]:
+        if self.artifact_roots is not None:
+            return self.artifact_roots
+        return self.files.roots_for_run(run_id, outputs_only=True)
 
     def list_artifacts(
         self,
-        run_id: str = "latest",
+        run_id: str,
         limit: int = 80,
         prefixes: list[str] | None = None,
+        offset: int = 0,
     ) -> list[ArtifactSummary]:
-        artifacts: list[ArtifactSummary] = []
-        normalized_prefixes = [
-            prefix.replace("\\", "/").strip("/").lower()
-            for prefix in (prefixes or [])
-            if prefix.strip()
-        ]
-        for root in self.artifact_roots:
-            if not root.exists():
+        roots = self._roots(run_id)
+        if prefixes is not None:
+            requested = [(self.files.project_root / p).resolve() for p in prefixes]
+            roots = [
+                p for p in requested if any(p.is_relative_to(root) for root in roots)
+            ]
+        artifacts = []
+        for path in islice(visible_files(roots), offset, offset + limit):
+            relative = path.relative_to(self.files.project_root).as_posix()
+            try:
+                size = path.stat().st_size
+            except FileNotFoundError:
                 continue
-            for path in sorted(root.rglob("*")):
-                if len(artifacts) >= limit:
-                    return artifacts
-                if not path.is_file() or path.suffix.lower() not in ARTIFACT_SUFFIXES:
-                    continue
-                relative = path.relative_to(self.project_root).as_posix()
-                if normalized_prefixes and not any(
-                    relative.lower().startswith(prefix)
-                    for prefix in normalized_prefixes
-                ):
-                    continue
-                artifacts.append(
-                    ArtifactSummary(
-                        artifact_id=relative,
-                        run_id=run_id,
-                        name=path.name,
-                        kind=self._kind_for(path),
-                        path=relative,
-                        size_bytes=path.stat().st_size,
-                    )
+            artifacts.append(
+                ArtifactSummary(
+                    artifact_id=relative,
+                    run_id=run_id,
+                    name=path.name,
+                    kind=self._kind_for(path),
+                    path=relative,
+                    size_bytes=size,
                 )
+            )
         return artifacts
 
     def read_artifact(
-        self,
-        artifact_id: str,
-        *,
-        max_chars: int = 80_000,
+        self, artifact_id: str, *, run_id: str = "", max_chars: int = 80_000
     ) -> ArtifactContent:
-        resolved = resolve_allowed_path(
-            self.project_root / artifact_id,
-            self.artifact_roots,
-        )
-        data = read_file(
-            resolved,
-            allowed_roots=self.artifact_roots,
-            max_chars=max_chars,
-        )
-        return ArtifactContent(
-            artifact_id=artifact_id,
-            path=resolved.relative_to(self.project_root).as_posix(),
-            content=str(data["content"]),
-            truncated=bool(data["truncated"]),
-        )
+        item = self.files.preview(artifact_id, self._roots(run_id), max_chars)
+        return ArtifactContent(artifact_id=item.path, **item.model_dump())
 
     @staticmethod
     def _kind_for(path: Path) -> str:

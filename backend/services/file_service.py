@@ -1,13 +1,15 @@
-"""Read-only file browsing for generated workbench artifacts."""
+"""Discover and preview text files within the selected run's workspace."""
 
 from __future__ import annotations
 
+import os
+from itertools import islice
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Iterable, Iterator
 
 from backend.schemas import FileContent, FileNode
-from config import OUTPUTS_DIR, PROJECT_ROOT, WORKSPACE_DIR
-from tools.file_tools import read_file, resolve_allowed_path
+from config import PROJECT_ROOT
+from tools.file_tools import SECRET_NAMES, SKIP_NAMES, resolve_allowed_path
 
 
 VISIBLE_SUFFIXES = {
@@ -21,9 +23,48 @@ VISIBLE_SUFFIXES = {
     ".toml",
     ".html",
     ".js",
+    ".jsx",
+    ".ts",
+    ".tsx",
+    ".mjs",
+    ".cjs",
     ".css",
+    ".csv",
 }
-SKIP_PARTS = {"sandboxes", "__pycache__", ".pytest_cache"}
+SKIP_PARTS = (
+    SKIP_NAMES | SECRET_NAMES | {"sandboxes", "dist", "build", "llm_config.json"}
+)
+
+
+def visible_name(name: str) -> bool:
+    return not name.startswith(".") and name.lower() not in SKIP_PARTS
+
+
+def linked(path: Path) -> bool:
+    return path.is_symlink() or os.path.isjunction(path)
+
+
+def visible_files(roots: Iterable[Path]) -> Iterator[Path]:
+    seen: set[Path] = set()
+    for root in roots:
+        if not root.is_dir() or linked(root):
+            continue
+        for parent, dirs, files in os.walk(root):
+            directory = Path(parent)
+            dirs[:] = sorted(
+                d for d in dirs if visible_name(d) and not linked(directory / d)
+            )
+            for name in sorted(files):
+                path = directory / name
+                if (
+                    visible_name(name)
+                    and path.suffix.lower() in VISIBLE_SUFFIXES
+                    and path not in seen
+                    and not linked(path)
+                    and path.is_file()
+                ):
+                    seen.add(path)
+                    yield path
 
 
 class FileService:
@@ -34,158 +75,122 @@ class FileService:
         file_roots: list[Path] | None = None,
         run_root_resolver: Callable[[str], list[str | Path]] | None = None,
     ) -> None:
-        self.project_root = Path(project_root).resolve()
-        self._run_root_resolver = run_root_resolver
-        self.file_roots = [
-            Path(root).resolve()
-            for root in (
-                file_roots
-                or [
-                    WORKSPACE_DIR,
-                    OUTPUTS_DIR,
-                    WORKSPACE_DIR / "runs",
-                    PROJECT_ROOT / "generated_product",
-                    PROJECT_ROOT / "examples" / "sample_outputs",
-                ]
-            )
+        self.project_root = project_root.resolve()
+        self.workspace = self.project_root / "workspace"
+        self.samples = self.project_root / "examples" / "sample_outputs"
+        self.containers = [
+            self.workspace,
+            self.project_root / "outputs",
+            self.project_root / "generated_product",
         ]
+        self.file_roots = (
+            file_roots if file_roots is not None else [*self.containers, self.samples]
+        )
+        self._run_root_resolver = run_root_resolver
 
-    def _run_root(self, run_id: str) -> Path:
-        return WORKSPACE_DIR / "runs" / run_id
-
-    def _run_scoped_roots(self, run_id: str) -> list[Path]:
+    def roots_for_run(self, run_id: str, *, outputs_only: bool = False) -> list[Path]:
         if run_id == "run_mock_reproduce":
-            return self.file_roots
-
-        candidates: list[str | Path] = []
+            return [self.samples]
+        run_root = self.workspace / "runs" / run_id
         if self._run_root_resolver is not None:
-            candidates.extend(self._run_root_resolver(run_id))
+            candidates = self._run_root_resolver(run_id)
         else:
-            candidates.extend(self._roots_from_run_service(run_id))
+            from backend.services.run_service import run_service
+            from backend.errors import NotFoundError
 
-        run_root = self._run_root(run_id)
-        if run_root.exists():
-            candidates.append(run_root)
-
-        roots: list[Path] = []
-        seen: set[str] = set()
-        for candidate in candidates:
-            root = self._resolve_project_path(candidate)
-            if root is None:
-                continue
-            key = root.as_posix().lower()
-            if key in seen:
-                continue
-            seen.add(key)
-            roots.append(root)
-        return roots
-
-    def _roots_from_run_service(self, run_id: str) -> list[str | Path]:
-        from backend.services.run_service import run_service
-
-        run = run_service.get_run(run_id)
-        result = run_service.get_result(run_id) or {}
-        roots: list[str | Path] = []
-        if run is not None:
-            summary = run.result_summary or {}
-            roots.extend(
-                self._path_values(
-                    summary,
+            run = run_service.get_run(run_id)
+            if run is None:
+                raise NotFoundError("Run not found")
+            # Keep paths from pre-workspace releases when the run explicitly owns them.
+            result = run_service.get_result(run_id) or {}
+            metadata = {**result, **run.result_summary}
+            candidates = [
+                metadata.get(k)
+                for k in (
                     "generated_code_output_dir",
                     "reproduce_output_dir",
                     "product_output_dir",
                 )
-            )
-        roots.extend(
-            self._path_values(
-                result,
-                "generated_repo_path",
-                "generated_code_output_dir",
-                "reproduce_output_dir",
-                "product_output_dir",
-            )
-        )
-        source_roots = self._source_repository_roots(result)
+            ]
+            if not outputs_only:
+                candidates.append(result.get("generated_repo_path"))
+                for record in (
+                    result,
+                    result.get("repository_understanding"),
+                    result.get("repo_scan"),
+                ):
+                    if isinstance(record, dict):
+                        candidates.append(record.get("repo_path"))
 
-        for action in run_service.list_actions(run_id):
-            cwd = str(action.cwd or "").strip()
-            if cwd:
-                roots.append(cwd)
-        roots.extend(source_roots)
-        return roots
-
-    @staticmethod
-    def _path_values(payload: dict[str, object], *keys: str) -> list[str]:
-        values: list[str] = []
-        for key in keys:
-            value = str(payload.get(key) or "").strip()
-            if value:
-                values.append(value)
-        return values
-
-    def _source_repository_roots(self, result: dict[str, object]) -> list[str]:
-        roots: list[str] = []
-        roots.extend(self._path_values(result, "repo_path"))
-        repository = result.get("repository_understanding")
-        if isinstance(repository, dict):
-            roots.extend(self._path_values(repository, "repo_path"))
-        repo_scan = result.get("repo_scan")
-        if isinstance(repo_scan, dict):
-            roots.extend(self._path_values(repo_scan, "repo_path"))
-        return roots
-
-    def _resolve_project_path(self, raw_path: str | Path) -> Path | None:
-        path = Path(raw_path).expanduser()
-        resolved = path.resolve() if path.is_absolute() else (self.project_root / path).resolve()
-        try:
-            resolved.relative_to(self.project_root)
-        except ValueError:
-            return None
-        return resolved
-
-    def list_files(self, run_id: str = "", limit: int = 200) -> list[FileNode]:
-        roots = self._run_scoped_roots(run_id) if run_id else self.file_roots
-        nodes: list[FileNode] = []
-        for root in roots:
-            if not root.exists():
+        roots = []
+        for raw in [run_root, *candidates]:
+            if not raw:
                 continue
-            for path in sorted(root.rglob("*")):
-                if len(nodes) >= limit:
-                    return nodes
-                if path.is_dir():
-                    continue
-                relative_parts = path.relative_to(root).parts
-                if any(part in SKIP_PARTS for part in relative_parts):
-                    continue
-                if path.suffix.lower() not in VISIBLE_SUFFIXES:
-                    continue
-                relative = path.relative_to(self.project_root).as_posix()
-                nodes.append(
-                    FileNode(
-                        path=relative,
-                        name=path.name,
-                        kind="file",
-                        size_bytes=path.stat().st_size,
-                    )
+            path = self.project_root / raw
+            root = path.resolve()
+            if path.absolute() != root or not any(
+                root != base and root.is_relative_to(base) for base in self.containers
+            ):
+                continue
+            if root.is_relative_to(self.workspace / "runs") and not root.is_relative_to(
+                run_root
+            ):
+                continue
+            if root.is_relative_to(self.workspace / "state"):
+                continue
+            if not any(root.is_relative_to(existing) for existing in roots):
+                roots.append(root)
+        return roots
+
+    def list_files(
+        self, run_id: str = "", limit: int = 200, offset: int = 0
+    ) -> list[FileNode]:
+        roots = self.roots_for_run(run_id) if run_id else self.file_roots
+        nodes = []
+        for path in islice(visible_files(roots), offset, offset + limit):
+            try:
+                size = path.stat().st_size
+            except FileNotFoundError:
+                continue
+            nodes.append(
+                FileNode(
+                    path=path.relative_to(self.project_root).as_posix(),
+                    name=path.name,
+                    kind="file",
+                    size_bytes=size,
                 )
+            )
         return nodes
 
-    def read_content(self, path: str, run_id: str = "", max_chars: int = 80_000) -> FileContent:
-        roots = self._run_scoped_roots(run_id) if run_id else self.file_roots
-        resolved = resolve_allowed_path(
-            self.project_root / path,
-            roots,
-        )
-        data = read_file(
-            resolved,
-            allowed_roots=roots,
-            max_chars=max_chars,
-        )
+    def visible_path(self, path: str, roots: list[Path]) -> Path:
+        candidate = self.project_root / path
+        resolved = resolve_allowed_path(candidate, roots)
+        if (
+            candidate.absolute() != resolved
+            or not resolved.is_file()
+            or resolved.suffix.lower() not in VISIBLE_SUFFIXES
+            or not all(
+                visible_name(p) for p in resolved.relative_to(self.project_root).parts
+            )
+        ):
+            raise PermissionError("File unavailable")
+        return resolved
+
+    def preview(self, path: str, roots: list[Path], max_chars: int) -> FileContent:
+        resolved = self.visible_path(path, roots)
+        with resolved.open(encoding="utf-8", errors="replace") as handle:
+            content = handle.read(max_chars + 1)
         return FileContent(
             path=resolved.relative_to(self.project_root).as_posix(),
-            content=str(data["content"]),
-            truncated=bool(data["truncated"]),
+            content=content[:max_chars],
+            truncated=len(content) > max_chars,
         )
+
+    def read_content(
+        self, path: str, run_id: str = "", max_chars: int = 80_000
+    ) -> FileContent:
+        roots = self.roots_for_run(run_id) if run_id else self.file_roots
+        return self.preview(path, roots, max_chars)
 
 
 file_service = FileService()

@@ -10,21 +10,12 @@ from urllib.parse import urlparse
 from uuid import uuid4
 
 from config import WORKSPACE_DIR
+from tools.output_paths import safe_relative_path
 from schemas.reproduction_schema import ImplementationBundle
 
 
 MAX_GENERATED_FILES = 24
 MAX_GENERATED_CHARS = 600_000
-FORBIDDEN_PATH_CHARACTERS = set('<>:"|?*')
-RESERVED_GENERATED_PATHS = {"code_agent_manifest.json"}
-WINDOWS_RESERVED_NAMES = {
-    "con",
-    "prn",
-    "aux",
-    "nul",
-    *(f"com{index}" for index in range(1, 10)),
-    *(f"lpt{index}" for index in range(1, 10)),
-}
 URL_PATTERN = re.compile(r"https://[^\s<>\]\[()\"']+")
 DOWNLOAD_SCRIPT_PATH = "scripts/download_data.py"
 FORBIDDEN_DOWNLOAD_TOKENS = (
@@ -40,23 +31,9 @@ FORBIDDEN_DOWNLOAD_TOKENS = (
 
 
 def _safe_relative_path(raw_path: str) -> PurePosixPath:
-    normalized = raw_path.strip().replace("\\", "/")
-    relative = PurePosixPath(normalized)
-    if not normalized or relative.is_absolute() or ".." in relative.parts:
-        raise ValueError(f"Unsafe generated file path: {raw_path}")
-    if not relative.parts or relative.parts[0].lower() == ".git":
-        raise ValueError(f"Unsafe generated file path: {raw_path}")
-    if relative.as_posix().lower() in RESERVED_GENERATED_PATHS:
+    relative = safe_relative_path(raw_path)
+    if relative.as_posix().lower() == "code_agent_manifest.json":
         raise ValueError(f"Reserved generated file path: {raw_path}")
-    for part in relative.parts:
-        reserved_name = part.split(".", maxsplit=1)[0].lower()
-        if (
-            part in {"", ".", ".."}
-            or any(character in FORBIDDEN_PATH_CHARACTERS for character in part)
-            or part.endswith((" ", "."))
-            or reserved_name in WINDOWS_RESERVED_NAMES
-        ):
-            raise ValueError(f"Unsafe generated file path: {raw_path}")
     return relative
 
 

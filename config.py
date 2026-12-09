@@ -6,7 +6,10 @@ import os
 from pathlib import Path
 
 
+from dotenv import load_dotenv
+
 PROJECT_ROOT = Path(__file__).resolve().parent
+load_dotenv(PROJECT_ROOT / ".env")
 WORKSPACE_DIR = PROJECT_ROOT / "workspace"
 OUTPUTS_DIR = PROJECT_ROOT / "outputs"
 PROMPTS_DIR = PROJECT_ROOT / "prompts"

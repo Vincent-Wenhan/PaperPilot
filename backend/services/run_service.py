@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import json
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from copy import deepcopy
 from pathlib import Path
 from threading import RLock
+from tempfile import NamedTemporaryFile
+import logging
 from typing import Any
 from uuid import uuid4
 
@@ -24,6 +26,7 @@ from backend.schemas import (
     RunRecord,
     WorkbenchEvent,
 )
+from backend.services.model_settings import resolve_key
 from backend.services.command_service import command_service
 from backend.services.event_service import STORAGE_DIR, event_service
 from backend.services.patch_service import patch_service
@@ -72,6 +75,8 @@ class InMemoryRunService:
     def __init__(self) -> None:
         self._lock = RLock()
         self._executor = ThreadPoolExecutor(max_workers=2)
+        self._futures: dict[str, Future] = {}
+        self._proposals_in_progress: set[str] = set()
         self._runs: dict[str, RunRecord] = {}
         self._events: dict[str, list[WorkbenchEvent]] = {}
         self._actions: dict[str, list[ActionRequest]] = {}
@@ -112,7 +117,11 @@ class InMemoryRunService:
                 parsed_actions: list[ActionRequest] = []
                 for raw_action in raw_actions:
                     try:
-                        parsed_actions.append(ActionRequest.model_validate(raw_action))
+                        action = ActionRequest.model_validate(raw_action)
+                        if action.execution_status == "running":
+                            action = action.model_copy(update={"execution_status": "failed",
+                                "execution_result": {"error": "Execution was interrupted by a restart."}})
+                        parsed_actions.append(action)
                     except Exception:
                         continue
                 self._actions[str(run_id)] = parsed_actions
@@ -407,14 +416,18 @@ class InMemoryRunService:
                     if run_id != MOCK_RUN_ID
                 },
             }
-            tmp_path = self._state_path.with_suffix(".json.tmp")
-            tmp_path.write_text(
-                json.dumps(payload, ensure_ascii=False, indent=2, default=str),
-                encoding="utf-8",
-            )
-            tmp_path.replace(self._state_path)
+            tmp_path = None
+            try:
+                with NamedTemporaryFile("w", dir=self._state_path.parent, delete=False, encoding="utf-8") as tmp:
+                    tmp_path = Path(tmp.name)
+                    json.dump(payload, tmp, ensure_ascii=False, default=str)
+                tmp_path.replace(self._state_path)
+            finally:
+                if tmp_path:
+                    tmp_path.unlink(missing_ok=True)
         except OSError:
-            return
+            logging.getLogger(__name__).exception("Could not persist workbench state")
+            raise
 
     def seed_mock_run(self) -> RunRecord:
         """Register the mock workbench run so action endpoints can mutate it.
@@ -474,7 +487,7 @@ class InMemoryRunService:
         for event in events:
             event_service.emit(event)
         if start_pipeline:
-            self._executor.submit(self.run_pipeline_now, run_id, request)
+            self._start_pipeline(run_id, request)
         return deepcopy(run)
 
     @staticmethod
@@ -483,12 +496,19 @@ class InMemoryRunService:
 
     def cancel_run(self, run_id: str, *, reason: str = "user_cancelled") -> RunRecord | None:
         """Mark a run as cancelled.  Only non-terminal runs can be cancelled."""
-        run = self.get_run(run_id)
-        if run is None:
-            return None
-        if run.status in {"succeeded", "failed", "cancelled"}:
-            raise ValueError(f"Run is already in terminal state: {run.status}")
         with self._lock:
+            run = self._runs.get(run_id)
+            if run is None:
+                return None
+            if run.status in {"success", "failed", "cancelled"}:
+                raise ValueError(f"Run is already in terminal state: {run.status}")
+            if run_id in self._proposals_in_progress or any(
+                action.execution_status == "running" for action in self._actions.get(run_id, [])
+            ):
+                raise ValueError("Wait for the reviewed operation to finish.")
+            future = self._futures.get(run_id)
+            if future is not None:
+                future.cancel()
             updated = run.model_copy(
                 update={
                     "status": "cancelled",
@@ -509,20 +529,58 @@ class InMemoryRunService:
         )
         return deepcopy(updated)
 
+    def _start_pipeline(self, run_id: str, request: RunCreateRequest) -> None:
+        with self._lock:
+            future = self._executor.submit(self.run_pipeline_now, run_id, request)
+            self._futures[run_id] = future
+
+        def finished(done: Future) -> None:
+            with self._lock:
+                if self._futures.get(run_id) is done:
+                    self._futures.pop(run_id, None)
+        future.add_done_callback(finished)
+
     def retry_run(self, run_id: str, *, from_step: str | None = None) -> RunRecord | None:
-        """Retry a failed run.  Returns the run with status=running."""
-        run = self.get_run(run_id)
-        if run is None:
-            return None
-        if run.status not in {"failed", "cancelled"}:
-            raise ValueError(
-                f"Run can only be retried from failed or cancelled state, not {run.status}"
-            )
-        request = RunCreateRequest(
+        if from_step not in {None, "", "start"}:
+            raise ValueError("This workflow supports retry from the start.")
+        return self._restart(run_id, retry=True)
+
+    def resume_run(self, run_id: str, *, approved: bool = True, feedback: str = "") -> RunRecord | None:
+        if not approved:
+            return self.cancel_run(run_id, reason=feedback or "Resume declined")
+        return self._restart(run_id, retry=False)
+
+    def _restart(self, run_id: str, *, retry: bool) -> RunRecord | None:
+        with self._lock:
+            run = self._runs.get(run_id)
+            if run is None:
+                return None
+            if retry and run.status not in {"cancelled", "failed"}:
+                raise ValueError("Retry requires a failed or cancelled run.")
+            if not retry and (run.status != "waiting_review" or self._results.get(run_id)):
+                raise ValueError("Review the pending action or product proposal for this run.")
+            if run_id in self._futures:
+                raise ValueError("Wait for the previous worker to finish before restarting.")
+            self._actions[run_id] = []
+            self._results.pop(run_id, None)
+            message = "Retrying workflow." if retry else "Starting planned workflow."
+            updated = run.model_copy(update={"status": "running", "summary": message,
+                                             "result_summary": {}, "updated_at": utc_now()})
+            self._runs[run_id] = updated
+            self._persist_state_locked()
+            self._append_event(run_id, node="run_intake", agent="Workbench",
+                               event_type="run_retry_started" if retry else "run_resumed",
+                               status="running", message=message)
+            self._start_pipeline(run_id, self._request_from_run(run))
+            return deepcopy(updated)
+
+    def _request_from_run(self, run: RunRecord) -> RunCreateRequest:
+        return RunCreateRequest(
             mode=run.mode,
             project_id=run.project_id,
             task=run.task,
             pdf_path=run.inputs.get("pdf_path", ""),
+            pdf_paths=run.inputs.get("pdf_paths", "").splitlines(),
             github_url=run.inputs.get("github_url", ""),
             hardware=run.inputs.get("hardware", "CPU only"),
             gpu_info=run.inputs.get("gpu_info", ""),
@@ -531,63 +589,12 @@ class InMemoryRunService:
             product_goal=run.inputs.get("product_goal", ""),
             preferred_type=run.inputs.get("preferred_type", "auto"),
             run_pipeline=True,
-            api_key=self._llm_configs.get(run_id, {}).get("api_key", ""),
+            api_key=self._llm_configs.get(run.run_id, {}).get("api_key", ""),
             base_url=run.inputs.get("llm_base_url", ""),
             model=run.inputs.get("llm_model", "gpt-4o-mini"),
             implementation_model=run.inputs.get("implementation_model", ""),
             mock_mode=run.inputs.get("mock_mode", "false").lower() == "true",
         )
-        with self._lock:
-            updated = run.model_copy(
-                update={
-                    "status": "running",
-                    "summary": f"Retrying run from {from_step or 'start'}...",
-                    "updated_at": utc_now(),
-                }
-            )
-            self._runs[run_id] = updated
-            self._persist_state_locked()
-        self._append_event(
-            run_id,
-            node="runner_review",
-            agent="Workbench",
-            event_type="run_retry_started",
-            status="running",
-            message=f"Retrying run from {from_step or 'start'}",
-            payload={"from_step": from_step},
-        )
-        self._executor.submit(self.run_pipeline_now, run_id, request)
-        return deepcopy(updated)
-
-    def resume_run(self, run_id: str, *, approved: bool = True, feedback: str = "") -> RunRecord | None:
-        """Resume a run waiting for input/approval."""
-        run = self.get_run(run_id)
-        if run is None:
-            return None
-        if run.status not in {"waiting_input", "waiting_approval", "waiting_review"}:
-            raise ValueError(
-                f"Run can only be resumed from waiting state, not {run.status}"
-            )
-        with self._lock:
-            updated = run.model_copy(
-                update={
-                    "status": "running",
-                    "summary": "Run resumed.",
-                    "updated_at": utc_now(),
-                }
-            )
-            self._runs[run_id] = updated
-            self._persist_state_locked()
-        self._append_event(
-            run_id,
-            node="runner_review",
-            agent="Workbench",
-            event_type="run_resumed",
-            status="running",
-            message=f"Run resumed: approved={approved}, feedback={feedback[:100]}",
-            payload={"approved": approved, "feedback": feedback},
-        )
-        return deepcopy(updated)
 
     def _inputs_from_request(self, request: RunCreateRequest) -> dict[str, str]:
         return {
@@ -664,6 +671,26 @@ class InMemoryRunService:
                 created_at=now,
             ),
         ]
+
+    def live_state(self, run_id: str) -> dict[str, Any] | None:
+        from backend.services.graph_service import graph_service
+
+        with self._lock:
+            run = self._runs.get(run_id)
+            if run is None:
+                return None
+            return {
+                "run": deepcopy(run),
+                "graph": graph_service.build_graph(run.mode, self._events.get(run_id, [])),
+                "actions": deepcopy(self._actions.get(run_id, [])),
+                "commands": command_service.list_results(run_id),
+                "result": deepcopy(self._results.get(run_id)),
+            }
+
+    def recent_runs(self, limit: int) -> list[RunRecord]:
+        with self._lock:
+            runs = (run for run in self._runs.values() if run.run_id != MOCK_RUN_ID)
+            return deepcopy(sorted(runs, key=lambda run: run.updated_at, reverse=True)[:limit])
 
     def get_run(self, run_id: str) -> RunRecord | None:
         with self._lock:
@@ -1004,12 +1031,15 @@ class InMemoryRunService:
 
     def _client_for_run(self, run_id: str) -> LLMClient:
         """Build an LLMClient for revision reruns from stored run config."""
-        run_llm_config = self._llm_configs.get(run_id, {})
+        run = self.get_run(run_id)
+        if run is None:
+            raise ValueError("Run not found")
+        request = self._request_from_run(run)
         return LLMClient(
-            api_key=str(run_llm_config.get("api_key") or "") or None,
-            base_url=str(run_llm_config.get("base_url") or "") or None,
-            model=str(run_llm_config.get("model") or "") or None,
-            mock_mode=bool(run_llm_config.get("mock_mode", True)),
+            api_key=resolve_key(request.api_key, request.base_url),
+            base_url=request.base_url or None,
+            model=request.model or None,
+            mock_mode=request.mock_mode,
         )
 
     def get_action(self, action_id: str) -> ActionRequest | None:
@@ -1099,6 +1129,8 @@ class InMemoryRunService:
             _, index, action = located
             if action.execution_status in {"succeeded", "failed", "blocked"}:
                 return self._execution_response_from_action(action)
+            if self._runs[action.run_id].status == "cancelled":
+                raise ValueError("Run was cancelled.")
             if action.execution_status == "running":
                 return self._execution_response_from_action(action)
             if action.status == "rejected":
@@ -1150,8 +1182,9 @@ class InMemoryRunService:
         request: RunCreateRequest,
     ) -> RunRecord | None:
         """Run the selected PaperPilot pipeline and persist status/events."""
-        if self.get_run(run_id) is None:
-            return None
+        current = self.get_run(run_id)
+        if current is None or current.status == "cancelled":
+            return current
         self._append_event(
             run_id,
             node="agent_runtime",
@@ -1163,50 +1196,56 @@ class InMemoryRunService:
         try:
             result = self._execute_pipeline(run_id, request)
         except Exception as exc:
-            message = str(exc) or type(exc).__name__
-            result_summary = {"pipeline_status": "failed", "errors": [message]}
-            self._store_result(run_id, result_summary)
+            with self._lock:
+                if self._runs[run_id].status == "cancelled":
+                    return deepcopy(self._runs[run_id])
+                message = str(exc) or type(exc).__name__
+                result_summary = {"pipeline_status": "failed", "errors": [message]}
+                self._store_result(run_id, result_summary)
+                self._append_event(
+                    run_id,
+                    node="agent_runtime",
+                    agent="Workbench Runner",
+                    event_type="pipeline_failed",
+                    status="failed",
+                    message=f"Agent pipeline failed: {message}",
+                    payload=result_summary,
+                )
+                return self._update_run_status(
+                    run_id,
+                    status="failed",
+                    summary=f"Agent pipeline failed: {message}",
+                    result_summary=result_summary,
+                )
+
+        with self._lock:
+            if self._runs[run_id].status == "cancelled":
+                return deepcopy(self._runs[run_id])
+            result_summary = self._summarize_result(result)
+            pipeline_status = str(result.get("pipeline_status") or "complete")
+            status = self._status_from_pipeline(pipeline_status)
+            actions = self._create_actions_from_result(run_id, result, request)
+            if actions:
+                result_summary["pending_actions"] = len(actions)
+                if status == "success":
+                    status = "waiting_review"
+            summary = self._summary_from_result(request, result_summary, status)
+            self._store_result(run_id, result)
             self._append_event(
                 run_id,
                 node="agent_runtime",
                 agent="Workbench Runner",
-                event_type="pipeline_failed",
-                status="failed",
-                message=f"Agent pipeline failed: {message}",
+                event_type="pipeline_finished",
+                status=status,
+                message=summary,
                 payload=result_summary,
             )
             return self._update_run_status(
                 run_id,
-                status="failed",
-                summary=f"Agent pipeline failed: {message}",
+                status=status,
+                summary=summary,
                 result_summary=result_summary,
             )
-
-        result_summary = self._summarize_result(result)
-        pipeline_status = str(result.get("pipeline_status") or "complete")
-        status = self._status_from_pipeline(pipeline_status)
-        actions = self._create_actions_from_result(run_id, result, request)
-        if actions:
-            result_summary["pending_actions"] = len(actions)
-            if status == "success":
-                status = "waiting_review"
-        summary = self._summary_from_result(request, result_summary, status)
-        self._store_result(run_id, result)
-        self._append_event(
-            run_id,
-            node="agent_runtime",
-            agent="Workbench Runner",
-            event_type="pipeline_finished",
-            status=status,
-            message=summary,
-            payload=result_summary,
-        )
-        return self._update_run_status(
-            run_id,
-            status=status,
-            summary=summary,
-            result_summary=result_summary,
-        )
 
     def _execute_pipeline(
         self,
@@ -1224,7 +1263,7 @@ class InMemoryRunService:
                 raise FileNotFoundError(f"PDF file not found: {missing[0]}")
             primary_pdf_path = pdf_paths[0]
         else:
-            primary_pdf_path = Path(request.pdf_path).expanduser()
+            primary_pdf_path = PROJECT_ROOT / Path(request.pdf_path).expanduser()
             if not request.pdf_path.strip():
                 raise ValueError(
                     "A local PDF path is required before the Workbench can run agents."
@@ -1233,13 +1272,15 @@ class InMemoryRunService:
                 raise FileNotFoundError(f"PDF file not found: {primary_pdf_path}")
 
         client = LLMClient(
-            api_key=request.api_key or None,
+            api_key=resolve_key(request.api_key, request.base_url),
             base_url=request.base_url or None,
             model=request.model or None,
             mock_mode=self._effective_mock_mode(request),
         )
 
         def progress(stage: str) -> None:
+            if self.get_run(run_id).status == "cancelled":
+                raise ValueError("Workflow cancelled")
             node = self._graph_node_for_progress_stage(stage, request.mode)
             self._append_event(
                 run_id,
@@ -1271,7 +1312,7 @@ class InMemoryRunService:
             if not normalized or normalized in seen:
                 continue
             seen.add(normalized)
-            paths.append(Path(normalized).expanduser())
+            paths.append(PROJECT_ROOT / Path(normalized).expanduser())
         return paths
 
     @staticmethod
@@ -1384,6 +1425,7 @@ class InMemoryRunService:
                     user_idea=request.task.strip(),
                     paper_name=current_pdf_path.stem.replace(" ", "_")[:80],
                     generate_code=False,
+                    output_dir=WORKSPACE_DIR / "runs" / run_id / "papers" / str(index),
                 )
             except Exception as exc:
                 message = str(exc) or type(exc).__name__
@@ -1460,6 +1502,30 @@ class InMemoryRunService:
         model: str = "",
         mock_mode: bool | None = None,
     ) -> dict[str, Any]:
+        with self._lock:
+            if run_id in self._proposals_in_progress:
+                raise ValueError("A proposal is already being generated for this run.")
+            run = self._runs.get(run_id)
+            if run is not None and run.status == "cancelled":
+                raise ValueError("Run was cancelled.")
+            self._proposals_in_progress.add(run_id)
+        try:
+            return self._execute_selected_proposal(run_id, proposal_index, api_key=api_key,
+                        base_url=base_url, model=model, mock_mode=mock_mode)
+        finally:
+            with self._lock:
+                self._proposals_in_progress.discard(run_id)
+
+    def _execute_selected_proposal(
+        self,
+        run_id: str,
+        proposal_index: int,
+        *,
+        api_key: str = "",
+        base_url: str = "",
+        model: str = "",
+        mock_mode: bool | None = None,
+    ) -> dict[str, Any]:
         from pipeline.productize_pipeline import execute_proposal
 
         run = self.get_run(run_id)
@@ -1479,12 +1545,15 @@ class InMemoryRunService:
         proposal = ProductProposal.model_validate(proposals[proposal_index])
         llm_config = stored.get("llm_config") if isinstance(stored.get("llm_config"), dict) else {}
         run_llm_config = self._llm_configs.get(run_id, {})
-        effective_api_key = api_key.strip() or str(run_llm_config.get("api_key") or "")
         effective_base_url = (
             base_url.strip()
             or str(run_llm_config.get("base_url") or "")
             or str(llm_config.get("base_url") or "")
         )
+        effective_api_key = api_key.strip()
+        session_endpoint = str(run_llm_config.get("base_url") or "").rstrip("/")
+        if not effective_api_key and effective_base_url.rstrip("/") == session_endpoint:
+            effective_api_key = str(run_llm_config.get("api_key") or "")
         effective_model = (
             model.strip()
             or str(run_llm_config.get("model") or "")
@@ -1500,7 +1569,7 @@ class InMemoryRunService:
             )
         )
         client = LLMClient(
-            api_key=effective_api_key or None,
+            api_key=resolve_key(effective_api_key, effective_base_url),
             base_url=effective_base_url or None,
             model=effective_model or None,
             mock_mode=effective_mock_mode,
@@ -1635,9 +1704,9 @@ class InMemoryRunService:
             action.run_id,
             node="patch_apply",
             agent="Workbench Runner",
-            event_type="patch_applied",
-            status="success",
-            message=f"Applied patch {result.patch_id} to {result.path}.",
+            event_type="patch_applied" if result.applied else "patch_rejected",
+            status="success" if result.applied else "failed",
+            message=result.message,
             payload=result.model_dump(mode="json"),
         )
         self._append_event(
@@ -1983,7 +2052,7 @@ class InMemoryRunService:
                         reason=str(spec.get("reason") or ""),
                     ),
                 )
-            if patch is None:
+            if patch is None or patch.run_id != run_id:
                 continue
             actions.append(
                 ActionRequest(
@@ -2014,7 +2083,7 @@ class InMemoryRunService:
 
     @staticmethod
     def _action_command(action: ActionRequest) -> str:
-        if action.status == "edited" and action.edited_command.strip():
+        if action.edited_command.strip():
             return action.edited_command.strip()
         return action.command.strip()
 
@@ -2082,7 +2151,7 @@ class InMemoryRunService:
         )
         with self._lock:
             self._events.setdefault(run_id, []).append(event)
-        event_service.emit(event)
+            event_service.emit(event)
 
     def _update_run_status(
         self,

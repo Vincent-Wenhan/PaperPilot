@@ -8,6 +8,8 @@ server absolute path.
 from __future__ import annotations
 
 import hashlib
+from pathlib import Path
+from tempfile import NamedTemporaryFile
 from uuid import uuid4
 
 from fastapi import APIRouter, UploadFile
@@ -24,51 +26,41 @@ CHUNK_SIZE = 1024 * 1024
 
 @router.post("/pdf")
 async def upload_pdf(file: UploadFile) -> dict[str, str]:
-    if not file.filename or not file.filename.lower().endswith(".pdf"):
-        raise InvalidArgumentError("Only PDF files are supported.")
-
-    UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
-    file_id = f"file_{uuid4().hex}"
-    dest = UPLOADS_DIR / f"{file_id}.pdf"
-    digest = hashlib.sha256()
-    total = 0
-    first_chunk = True
+    temp_path = None
     try:
-        with dest.open("wb") as output:
-            while True:
-                chunk = await file.read(CHUNK_SIZE)
-                if not chunk:
-                    break
+        if not file.filename or not file.filename.lower().endswith(".pdf"):
+            raise InvalidArgumentError("Select a PDF file.")
+        UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
+        file_id = f"file_{uuid4().hex}"
+        name = f"{file_id}.pdf"
+        digest = hashlib.sha256()
+        total = 0
+        with NamedTemporaryFile(
+            dir=UPLOADS_DIR, suffix=".part", delete=False
+        ) as output:
+            temp_path = Path(output.name)
+            while chunk := await file.read(CHUNK_SIZE):
+                if total == 0 and not chunk.startswith(b"%PDF-"):
+                    raise InvalidArgumentError(
+                        "The file does not have a PDF signature."
+                    )
                 total += len(chunk)
                 if total > MAX_PDF_BYTES:
-                    output.close()
-                    dest.unlink(missing_ok=True)
                     raise InvalidArgumentError(
-                        "PDF exceeds the 100MB upload limit.",
-                        status_code=413,
+                        "PDF exceeds the 100 MB limit.", status_code=413
                     )
-                if first_chunk:
-                    first_chunk = False
-                    if not chunk.startswith(b"%PDF-"):
-                        output.close()
-                        dest.unlink(missing_ok=True)
-                        raise InvalidArgumentError(
-                            "Invalid PDF signature (must start with %PDF-).",
-                            status_code=400,
-                        )
-                digest.update(chunk)
                 output.write(chunk)
+                digest.update(chunk)
+        if not total:
+            raise InvalidArgumentError("The PDF is empty.")
+        temp_path.replace(UPLOADS_DIR / name)
+        return {
+            "file_id": file_id,
+            "pdf_path": f"uploads/{name}",
+            "size_bytes": str(total),
+            "sha256": digest.hexdigest(),
+        }
     finally:
+        if temp_path is not None:
+            temp_path.unlink(missing_ok=True)
         await file.close()
-
-    if total == 0:
-        dest.unlink(missing_ok=True)
-        raise InvalidArgumentError("Uploaded PDF file is empty.")
-
-    return {
-        "file_id": file_id,
-        "pdf_path": str(dest),
-        "size_bytes": str(total),
-        "sha256": digest.hexdigest(),
-    }
-

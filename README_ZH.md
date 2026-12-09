@@ -26,12 +26,12 @@ outputs/         兼容旧 pipeline 的本地输出目录
 
 ## 安装
 
-推荐 Python 3.12。
+使用 Python 3.12 和 Node.js 22.12 或更新版本。
 
 ```bash
 python -m pip install --upgrade pip
-python -m pip install -r requirements.txt
-python -m pip install -r requirements-dev.txt
+python -m pip install -c constraints.txt -r requirements.txt
+python -m pip install -c constraints.txt -r requirements-dev.txt
 python -m pip check
 python -c "import fitz, langgraph, openai, yaml; print('imports ok')"
 ```
@@ -55,23 +55,14 @@ python -m uvicorn backend.main:app --reload --host 127.0.0.1 --port 8000
 
 ```bash
 cd frontend
-npm run dev -- --hostname 127.0.0.1 --port 3000
+npm run dev
 ```
 
 浏览器打开 `http://localhost:3000`。
 
 ## LLM 配置
 
-PaperPilot 使用 OpenAI-compatible Chat Completions 接口。可以通过 Workbench 设置/API 或环境变量配置：
-
-```bash
-set LLM_API_KEY=...
-set LLM_BASE_URL=https://api.openai.com/v1
-set LLM_MODEL=gpt-4o-mini
-set LLM_MOCK_MODE=false
-```
-
-`LLM_MOCK_MODE=true` 用于本地 mock 演示。API key 不会写入仓库配置文件。
+PaperPilot 使用兼容 OpenAI Chat Completions 的接口。首次体验可在新建任务时选择 Mock Mode。连接真实模型时，在工作台输入当次会话的密钥，或将仓库根目录的 .env.example 复制为 .env，填写供应商的 LLM_API_KEY、LLM_BASE_URL 和 LLM_MODEL。环境密钥仅发往对应的端点。工作台会保存模型偏好，会话密钥在页面关闭后需要重新输入。通过配置 API 持久保存密钥需要可用的系统密钥环。
 
 ## Reproduce Mode
 
@@ -103,35 +94,21 @@ workspace/runs/<run_id>/outputs/code/
     -> 原型计划 -> 评估/修订 -> 静态产品原型
 ```
 
-生成的产品原型是静态 Web bundle，不需要 Streamlit：
+选定方案后，产物位于 `workspace/runs/<run_id>/generated_product/`。其中的
+manifest 列出浏览器入口、FastAPI 适配器、文件清单和启动命令，运行方式见产物内的
+README。Python 库还提供可单独调用的 Next.js 应用生成器。
 
-```text
-generated_product/<product_name>/
-  index.html
-  app.js
-  adapter.js
-  styles.css
-  README.md
-  product_spec.md
-  outputs/
-```
+## 本地发布运行方式
 
-运行方式：
+使用单个后端进程监听 127.0.0.1。在 frontend 目录执行 `npm run build` 和 `npm start`。
+工作台面向受信任的单个本机用户。右上角历史记录可重开任务，刷新后可继续审阅或下载文件。
 
-```bash
-cd generated_product/<product_name>
-python -m http.server 8000
-```
+生成阶段执行静态检查。要执行已审批的项目命令，需安装可选 Docker SDK
+（`python -m pip install docker`）、启动 Docker，并预先执行
+`docker pull python:3.12-alpine`。容器离线运行，可写副本在退出时清除。
+已安装项目依赖的本地镜像可用环境变量 PAPERPILOT_RUNNER_IMAGE 指定。
 
-也可以直接用浏览器打开 `index.html`。
-
-Workbench 创建的新 Productize run 会把产品原型写到：
-
-```text
-workspace/runs/<run_id>/generated_product/
-```
-
-生成的 `adapter.js` 默认 mock mode。真实模型接入必须先人工审查原仓库的推理入口、依赖、checkpoint、输入输出和错误处理。
+发布审查的验收条件和验证记录见 [本地工作台发布审查](docs/release-review.zh-CN.md)。
 
 ## 验证
 
@@ -139,5 +116,5 @@ workspace/runs/<run_id>/generated_product/
 python -m compileall main.py config.py
 python -m compileall agents tools pipeline productize schemas runtime graphs backend
 python -m pytest tests/ -q
-cd frontend && npm test && npm run build
+cd frontend && npm run lint && npm test && npm run build
 ```

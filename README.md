@@ -34,16 +34,16 @@ outputs/         Backward-compatible local pipeline outputs
 - Route risky commands and patch application through reviewable actions.
 - Stream workbench events over WebSocket from the backend event service.
 - Productize one or multiple papers into capability cards, method composition, PRD, MVP scope, prototype plan, and evaluation.
-- Generate product prototypes as static browser bundles: `index.html`, `app.js`, `adapter.js`, `styles.css`, `README.md`, `product_spec.md`, and `outputs/`.
+- Generate a browser prototype with a FastAPI adapter, a manifest, a product specification and local start instructions.
 
 ## Install
 
-Python 3.12 is recommended.
+Use Python 3.12 and Node.js 22.12 or later.
 
 ```bash
 python -m pip install --upgrade pip
-python -m pip install -r requirements.txt
-python -m pip install -r requirements-dev.txt
+python -m pip install -c constraints.txt -r requirements.txt
+python -m pip install -c constraints.txt -r requirements-dev.txt
 python -m pip check
 python -c "import fitz, langgraph, openai, yaml; print('imports ok')"
 ```
@@ -67,23 +67,14 @@ Start the Next.js frontend in another terminal:
 
 ```bash
 cd frontend
-npm run dev -- --hostname 127.0.0.1 --port 3000
+npm run dev
 ```
 
 Open `http://localhost:3000`.
 
 ## LLM Configuration
 
-PaperPilot uses an OpenAI-compatible Chat Completions client. Configure via the workbench settings/API or environment variables:
-
-```bash
-set LLM_API_KEY=...
-set LLM_BASE_URL=https://api.openai.com/v1
-set LLM_MODEL=gpt-4o-mini
-set LLM_MOCK_MODE=false
-```
-
-`LLM_MOCK_MODE=true` runs local mock outputs for demos. API keys are not written to repository config files.
+Select Mock Mode in the new run dialog to try both workflows locally. For a live model, enter a session key in the workbench or copy .env.example to .env at the repository root and configure LLM_API_KEY, LLM_BASE_URL and LLM_MODEL. The environment key is scoped to its provider endpoint. The workbench saves model preferences. To persist a key through the configuration API, install and configure an OS keyring.
 
 ## Reproduce Mode
 
@@ -115,33 +106,24 @@ papers -> capability cards -> synthesis -> PRD/MVP
       -> prototype plan -> evaluation/revision -> static scaffold
 ```
 
-Generated product bundles are static web prototypes. They do not require Streamlit or Python dependencies:
+Each selected proposal produces a mock-first prototype under
+`workspace/runs/<run_id>/generated_product/`. Its manifest lists the browser
+entrypoint, FastAPI adapter, commands and generated files. Open the bundle's
+README to run that prototype. The Python library also exports a Next.js
+generator for callers that need a separate App Router project.
 
-```text
-generated_product/<product_name>/
-  index.html
-  app.js
-  adapter.js
-  styles.css
-  README.md
-  product_spec.md
-  outputs/
-```
+## Running the local release
 
-Run a generated prototype by opening `index.html` directly, or serve the directory:
+Start the API with a single worker on 127.0.0.1. In the frontend directory,
+run `npm run build` and `npm start`. The workbench is designed for a trusted local
+user. Run history, file previews, full-file downloads and pending reviews are
+available after a page reload.
 
-```bash
-cd generated_product/<product_name>
-python -m http.server 8000
-```
-
-Workbench-created Productize runs write the generated product under:
-
-```text
-workspace/runs/<run_id>/generated_product/
-```
-
-The generated `adapter.js` defaults to mock mode. Real model integration requires manual review of the source repository inference path before disabling mock mode.
+The workbench uses static checks during generation. Approving a project command
+requires the optional Docker SDK (`python -m pip install docker`), a running
+daemon and the local `python:3.12-alpine` image. Fetch it once with
+`docker pull python:3.12-alpine`. The command runs on a disposable copy with
+network access disabled. Use PAPERPILOT_RUNNER_IMAGE to select a local image with the project dependencies installed.
 
 ## Verification
 
@@ -149,5 +131,5 @@ The generated `adapter.js` defaults to mock mode. Real model integration require
 python -m compileall main.py config.py
 python -m compileall agents tools pipeline productize schemas runtime graphs backend
 python -m pytest tests/ -q
-cd frontend && npm test && npm run build
+cd frontend && npm run lint && npm test && npm run build
 ```

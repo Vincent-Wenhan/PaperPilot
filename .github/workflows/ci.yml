@@ -20,8 +20,9 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt
-          pip install -r requirements-dev.txt
+          pip install -c constraints.txt -r requirements.txt
+          pip install -c constraints.txt -r requirements-dev.txt
+          python -m pip check
 
       - name: Check Python syntax
         run: |
@@ -30,6 +31,12 @@ jobs:
 
       - name: Run tests
         run: pytest tests/ -v --tb=long
+
+      - name: Verify the reviewed-command container
+        run: |
+          python -m pip install docker
+          docker pull python:3.12-alpine
+          PYTHONPATH=. python tests/browser/container_smoke.py
 
   frontend:
     runs-on: ubuntu-latest
@@ -41,10 +48,51 @@ jobs:
       - name: Set up Node
         uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
 
       - name: Install and build frontend
         run: |
           cd frontend
           npm ci
+          npm run lint
+          npm test
           npm run build
+
+      - name: Set up Python for browser tests
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Exercise both workflows in Chromium
+        run: |
+          python -m pip install -c constraints.txt -r requirements.txt playwright
+          python -m playwright install --with-deps chromium
+          python -m uvicorn backend.main:app --host 127.0.0.1 --port 8000 &
+          (cd frontend && npm start) &
+          curl --fail --retry 20 --retry-connrefused --retry-delay 1 http://127.0.0.1:8000/api/health
+          curl --fail --retry 20 --retry-connrefused --retry-delay 1 --output /dev/null http://127.0.0.1:3000
+          python tests/browser/workbench_smoke.py
+
+      - name: Build and exercise a generated Next.js app
+        run: |
+          python - <<'PY'
+          import os
+          from pathlib import Path
+          from productize import generate_nextjs_app
+          from schemas.product_schema import PRD, ProductPlan
+
+          title = 'Research "Demo"'
+          plan = ProductPlan(
+              jtbd="Explore an example input", selected_product=title, selection_reason="Browser acceptance test",
+              prd=PRD(product_name=title, problem_statement="Explain a sample prediction"),
+          )
+          generate_nextjs_app(plan, Path(os.environ["RUNNER_TEMP"]) / "paperpilot-prototype")
+          PY
+          cd "$RUNNER_TEMP/paperpilot-prototype"
+          npm install
+          npm run lint
+          npm test
+          npx playwright install --with-deps chromium
+          npm run test:e2e
